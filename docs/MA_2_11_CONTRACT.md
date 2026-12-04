@@ -37,11 +37,17 @@ Discovery uses the server's `/api-docs/commands.json`, `auth/me`, `auth/scopes`,
 
 `homeii_flow/playback/play_media` supports `start_item` (URI or MA media object), legacy `sort_by`, and advertised `sort_field`, `sort_direction` (`asc`/`desc`) and fractional `start_position`. The newer arguments require successful parameter discovery and are rejected before dispatch if unavailable or unknown; MA 2.10 otherwise silently ignores them. Send the parent playlist/album URI rather than its visible page. A radio-mode request does not send an additional shuffle mutation. Existing active-queue/group resolution remains authoritative.
 
+Player snapshots reuse the queue catalog they already fetch to select the media-relative position and its matching timestamp. An active queue clock is used only when its current queue-item ID matches the player's current media (or their media URIs match when IDs are unavailable). This avoids stream-relative zero positions after seeking or resuming; external sources, mismatched items and missing clocks retain the player-clock fallback.
+
 `homeii_flow/timers/set` accepts `{player, scope:"music_assistant", mode:"duration"|"end_of_item"|"end_of_chapter", seconds?}`. Duration accepts integer seconds 1–86400 or integer minutes. Native timers always stop playback. End modes imply native ownership. The result includes `id:"ma:<player_id>"`, `player`, `player_id`, `scope`, `mode`, `enabled` and `ends_at` (ISO or null while an end timer waits in paused playback).
 
 `timers/get` accepts optional `player`, reads MA's sleep timer and, when the server advertises timer modes, player state. It includes `native_timer` and an active native entry in `timers`. Optional read failures retain Engine timers and return `native_timer_error: {code, ma_error_code}`; known absent native reads are skipped. `timers/delete` accepts `scope:"music_assistant"` plus player, or `timer_id:"ma:<id>"`. Native timer commands are `players/sleep_timer/get`, `set`, and `clear`.
 
 No native timer is stored as an Engine executor. Unsupported modes are rejected before any ownership change. Setting a supported timer removes all legacy timers targeting that same native player before dispatch. A supported native timer is cleared before saving a legacy timer. Uncertain MA writes are never replayed and do not restore the conflicting former timer. MA 2.10 duration requests send `player_id` and `seconds`, without `mode`; end modes require the advertised `mode` parameter.
+
+Timer set/delete requests share an Engine mutation lock, so overlapping native/local requests cannot leave two owners. A local replacement is fully validated before clearing a native timer. A denied or unconfirmed clear prevents installing the local replacement.
+
+Due-timer and switch runners claim the exact stored timer version under the same lock and persist its removal before dispatch; the playback wait runs outside the lock. Concurrently saved replacements remain intact. A failed claim save restores the pending timer without dispatch. A failed or uncertain dispatched action remains consumed and is reported without automatic replay.
 
 ## Extended media APIs
 
@@ -75,5 +81,13 @@ Checked official 2.10.0 and [2.10.15, the latest 2.10 patch checked in this audi
 | MCP | [`fastmcp_server` default mount](https://github.com/music-assistant/server/blob/2.10.0/music_assistant/providers/fastmcp_server/constants.py#L19) is `/mcp/v1`; it is configurable, so presence alone never establishes the configured endpoint. |
 
 Playlist mutations and advanced media commands remain governed by the discovered server signature; the bridge does not strip unsupported safety arguments or invent equivalent behavior. This is source-contract and automated runtime verification, not a claim of a physical MA 2.10 device test.
+
+### Local acceptance evidence (2026-12-04)
+
+`tests/test_ma_wire_contract.py` runs the complete production MA client over real aiohttp WebSockets bound only to `127.0.0.1`, with explicit 2.10.0/schema 63 and 2.10.15/schema 65 wire fixtures. It checks authentication framing, streamed playlist results with interleaved events, permission-denial code 22 crossing the Engine bridge, and a mutation whose socket closes before acknowledgement: the result is uncertain, reconnect restores reads, and the mutation is sent exactly once. The permission fixtures represent a guest scope denial and a member item-access denial; they do not claim to validate a real server's account policy.
+
+Timer tests also cover concurrent native/local ownership, concurrent delete, rejected and uncertain native clears, unsupported modes, invalid replacement input, and preservation of Engine timers when optional MA reads fail. Announcement checks cover uncertain native dispatch without fallback and explicit HA TTS without a real HA entity. Lighting checks include switching ownership during an artwork download before the light command is dispatched.
+
+A full isolated MA 2.10 server was not launched on this Windows host: Docker and ffmpeg are absent, and WSL reports that it is not installed. The official [2.10.15 source requirements](https://github.com/music-assistant/server/blob/2.10.15/README.md#running-the-server) require system/native components; installing a Linux/container runtime or adapting that server to Windows is outside this local acceptance run. Actual MA 2.10 account permissions, provider behavior, audible announcements and physical light output remain device/server acceptance checks.
 
 Source contracts were checked against the official [MA 2.11.0rc1 source](https://github.com/music-assistant/server/tree/2.11.0rc1) and its pinned `music-assistant-models==1.1.257`. Physical integration and provider behavior remain release acceptance checks.

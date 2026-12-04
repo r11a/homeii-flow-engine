@@ -348,6 +348,19 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["players"][0]["active_queue"], "leader")
         self.assertFalse(result["players"][1]["queue_active"])
 
+    async def test_player_snapshot_uses_active_queue_clock_after_seek(self):
+        self.runtime.async_music_assistant_command = AsyncMock(side_effect=[
+            {"data": [{"player_id": "wiim", "active_source": "wiim", "playback_state": "playing", "elapsed_time": 0, "elapsed_time_last_updated": 1788992091, "current_media": {"queue_item_id": "same-item"}},
+                      {"player_id": "external", "active_source": "airplay", "elapsed_time": 8, "elapsed_time_last_updated": 1788992091}]},
+            {"data": [{"queue_id": "wiim", "active": True, "elapsed_time": 12.5, "elapsed_time_last_updated": 1788992090, "current_item": {"queue_item_id": "same-item"}},
+                      {"queue_id": "external", "active": True, "elapsed_time": 99, "elapsed_time_last_updated": 1788992090}]},
+        ])
+        players = (await self.runtime.async_players_snapshot())["players"]
+        self.assertEqual(players[0]["media_position"], 12.5)
+        self.assertEqual(players[0]["attributes"]["media_position_updated_at"], "2026-09-09T22:14:50+00:00")
+        self.assertEqual(players[1]["media_position"], 8)
+        self.assertEqual(self.runtime.async_music_assistant_command.await_count, 2)
+
     async def queue(self, command):
         self.runtime.async_music_assistant_command = command
         return await self.runtime._try_music_queue_command_bridge(entity_id="native", queue_id="stale-before-grouping", player=None, limit_before=50, limit_after=450)

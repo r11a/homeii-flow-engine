@@ -609,6 +609,11 @@ class HomeiiFlowTimerSwitch(SwitchEntity):
         if timer is None:
             self.remove_from_registry()
             return
+        ends_at = _parse_utc_datetime(timer.get("ends_at") or timer.get("target_at"))
+        if ends_at is None or ends_at > due_at:
+            return
+        if not await self._runtime._async_claim_timer(timer):
+            return
         self._last_triggered_at = _utc_iso()
         try:
             result = await self._runtime.async_execute_timer(timer)
@@ -627,8 +632,8 @@ class HomeiiFlowTimerSwitch(SwitchEntity):
         result["runner"] = "homeii_timer_switch"
         self._last_result = result
         self._runtime._last_timer_action = result
-        await self._runtime.async_delete_timer({"profile_id": self._profile_id, "timer_id": self._timer_id})
-        self.remove_from_registry()
+        # Claiming already persisted removal and notified the entity manager.
+        # A replacement with the same id may now exist; do not delete it here.
 
 
 class HomeiiFlowVolumeRuleSwitch(SwitchEntity):

@@ -67,6 +67,16 @@ class ArtworkLightingTests(IsolatedAsyncioTestCase):
         await self.controller._apply('media_player.computer')
         self.hass.services.async_call.assert_not_awaited()
 
+    async def test_ownership_change_during_download_suppresses_pending_light_write(self):
+        await self.configure()
+        async def image():
+            await self.controller.configure({'player':'media_player.computer','owner':'music_assistant'})
+            return picture((20,30,200)),'image/png'
+        self.image.side_effect=image
+        await self.controller._apply('media_player.computer')
+        self.hass.services.async_call.assert_not_awaited()
+        self.assertEqual(self.controller.snapshot()['rules']['media_player.computer']['owner'], 'music_assistant')
+
     async def test_track_change_during_download_does_not_apply_old_colors(self):
         await self.configure()
         async def image():

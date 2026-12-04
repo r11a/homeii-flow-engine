@@ -75,6 +75,31 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["sent"])
         self.assertTrue(result["partial"])
 
+    async def test_native_announcement_disconnect_is_unconfirmed_without_ha_fallback(self):
+        r = self.runtime()
+        r.hass.states.get = lambda _: None
+        r._resolve_ma_player_id = lambda _: "native-browser"
+        error = RuntimeError("Disconnected after sending")
+        error.uncertain = True
+        r.async_music_assistant_command = AsyncMock(side_effect=error)
+        result = await r.async_send_announcement({"message": "https://example.test/test.mp3", "players": ["native-browser"]})
+        self.assertEqual(result["status"], "unconfirmed")
+        self.assertIsNone(result["ok"])
+        self.assertFalse(result["started"])
+        self.assertEqual(r.async_music_assistant_command.await_count, 1)
+        r.async_call_service_response.assert_not_awaited()
+
+    async def test_native_player_with_explicit_ha_tts_requires_real_entity(self):
+        r = self.runtime()
+        r.hass.states.get = lambda _: None
+        r._resolve_ma_player_id = lambda _: "native-browser"
+        r._ha_entity_for_ma_player = lambda _: ""
+        r.async_music_assistant_command = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, "no Home Assistant entity"):
+            await r.async_send_announcement({"message": "Dinner", "players": ["native-browser"], "tts_entity": "tts.test"})
+        r.async_music_assistant_command.assert_not_awaited()
+        r.async_call_service_response.assert_not_awaited()
+
     async def test_explicit_tts_failure_is_not_replayed(self):
         r = self.runtime()
         r.async_call_service_response.side_effect = asyncio.TimeoutError("uncertain")

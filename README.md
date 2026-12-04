@@ -302,6 +302,7 @@ Report both HOMEii versions, HA and MA versions/schema, player model/protocol, p
 Validation commands:
 
 ```sh
+python -m pip install Pillow aiohttp
 python -B -m unittest discover -s tests
 python -B scripts/validate_repo.py
 ```

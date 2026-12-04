@@ -13,7 +13,7 @@ caps = runpy.run_path(str(ROOT / "ma_capabilities.py"))
 source = ROOT / "runtime.py"
 tree = ast.parse(source.read_text(encoding="utf-8"))
 cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "HomeiiFlowRuntime")
-methods = {"_async_execute_play_media", "_music_library_command_attempts", "_media_type_command_roots", "async_native_timer", "async_get_timers", "async_set_timer"}
+methods = {"_async_execute_play_media", "_music_library_command_attempts", "_media_type_command_roots", "async_native_timer", "async_get_timers", "async_set_timer", "_async_set_timer"}
 cls.body = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in methods]
 ns = {**caps, "asyncio": asyncio, "copy": copy, "datetime": datetime, "timedelta": timedelta, "UTC": UTC,
       "HomeiiFlowServiceUnavailable": RuntimeError, "DEFAULT_PROFILE_ID": "default",
@@ -49,6 +49,7 @@ class MA210CompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
     def runtime(self, discovered=True):
         r = ns["HomeiiFlowRuntime"]()
+        r._timer_mutation_lock = asyncio.Lock()
         r._ma_capabilities = legacy_capabilities() if discovered else caps["build_capabilities"]({}, None, None, None, None, None)
         r._resolve_ma_player_id = lambda value: value.removeprefix("media_player.")
         r._player_readiness = lambda _: {"ready": True}

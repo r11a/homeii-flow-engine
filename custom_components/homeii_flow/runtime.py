@@ -982,6 +982,7 @@ class HomeiiFlowRuntime:
         self._last_schedule_action: dict[str, Any] | None = None
         self._last_timer_action: dict[str, Any] | None = None
         self._timer_execution_tasks: dict[tuple[str, str, str], asyncio.Task] = {}
+        self._timer_mutation_lock = asyncio.Lock()
         self._last_volume_action: dict[str, Any] | None = None
         self._last_announcement_action: dict[str, Any] | None = None
         self._last_button_action: dict[str, Any] | None = None
@@ -2720,7 +2721,7 @@ class HomeiiFlowRuntime:
             return unique_name_matches[0]
         return f"media_player.homeii_{_safe_id_part(player_id)}" if player_id else ""
 
-    def _normalize_ma_player(self, raw: Any) -> dict[str, Any] | None:
+    def _normalize_ma_player(self, raw: Any, *, queue: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Normalize a MA 2.10 PlayerState for the card contract."""
         if not isinstance(raw, dict):
             return None
@@ -2740,7 +2741,7 @@ class HomeiiFlowRuntime:
         active_queue = _clean_string(_dict_first(raw, "active_queue", "queue_id"))
         artwork_url = _clean_string(media.get("homeii_artwork_url"))
         friendly_name = _clean_string(_dict_first(raw, "name", "display_name") or entity_id or player_id)
-        elapsed_position, elapsed_updated_at = playback_position_pair(raw)
+        elapsed_position, elapsed_updated_at = playback_position_pair(raw, queue=queue)
         attributes = {
             "friendly_name": friendly_name,
             "registry_platform": "music_assistant",
@@ -2821,7 +2822,8 @@ class HomeiiFlowRuntime:
         queues = queue_response.get("data") if isinstance(queue_response, dict) else queue_response
         if not isinstance(queues, list):
             raise HomeiiFlowServiceUnavailable("Music Assistant returned an invalid queue catalog.")
-        queue_ids = {_clean_string(item.get("queue_id")) for item in queues if isinstance(item, dict)}
+        queues_by_id = {_clean_string(item.get("queue_id")): item for item in queues if isinstance(item, dict)}
+        queue_ids = set(queues_by_id)
         resolved_players = []
         for raw in raw_players:
             if not isinstance(raw, dict):
@@ -2834,7 +2836,7 @@ class HomeiiFlowRuntime:
             resolved_players.append({**raw, "active_queue": queue_id})
         players = [
             player
-            for player in (self._normalize_ma_player(raw) for raw in resolved_players)
+            for player in (self._normalize_ma_player(raw, queue=queues_by_id.get(raw["active_queue"])) for raw in resolved_players)
             if player
         ]
         self._ma_players_by_entity = {
@@ -4245,6 +4247,11 @@ class HomeiiFlowRuntime:
         return result
 
     async def async_set_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Serialize timer ownership changes across native and Engine timers."""
+        async with self._timer_mutation_lock:
+            return await self._async_set_timer(payload)
+
+    async def _async_set_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Store or update a one-shot timer."""
         if payload.get("scope") == "music_assistant" or payload.get("mode") in {"end_of_item", "end_of_chapter"}:
             return await self.async_native_timer(payload, "set" if payload.get("enabled", True) else "clear")
@@ -4252,9 +4259,6 @@ class HomeiiFlowRuntime:
         player = str(payload.get("player") or payload.get("entity_id") or "").strip()
         if not player:
             raise ValueError("player is required")
-
-        if getattr(self, "_ma_capabilities", {}).get("features", {}).get("sleep_timer") is True:
-            await self.async_native_timer({"player": player}, "clear")
 
         ends_at = _parse_utc_datetime(payload.get("ends_at") or payload.get("target_at"))
         if ends_at is None:
@@ -4291,6 +4295,9 @@ class HomeiiFlowRuntime:
             "created_at": existing.get("created_at") or _utc_iso(),
             "updated_at": _utc_iso(),
         }
+        # Validate the replacement fully before changing the native owner.
+        if getattr(self, "_ma_capabilities", {}).get("features", {}).get("sleep_timer") is True:
+            await self.async_native_timer({"player": player}, "clear")
         timers = [
             existing_timer
             for existing_timer in self.timers()
@@ -4309,6 +4316,11 @@ class HomeiiFlowRuntime:
         return timer
 
     async def async_delete_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Serialize deletion with timer creation and ownership changes."""
+        async with self._timer_mutation_lock:
+            return await self._async_delete_timer(payload)
+
+    async def _async_delete_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Delete a one-shot timer by id or player."""
         if payload.get("scope") == "music_assistant" or str(payload.get("timer_id") or payload.get("id") or "").startswith("ma:"):
             return await self.async_native_timer(payload, "clear")
@@ -4337,6 +4349,23 @@ class HomeiiFlowRuntime:
         )
         return {"profile_id": profile_id, "timer_id": timer_id, "player": player, "removed": removed}
 
+    async def _async_claim_timer(self, timer: dict[str, Any]) -> bool:
+        """Consume only this stored timer version before dispatching its action."""
+        async with self._timer_mutation_lock:
+            existing = self.timers()
+            if not bool(timer.get("enabled", True)) or not any(item is timer for item in existing):
+                return False
+            self._storage["timers"] = [item for item in existing if item is not timer]
+            self._stats_cache = None
+            try:
+                await self.async_save()
+            except BaseException:
+                # No action was dispatched; a failed/cancelled save must not
+                # discard the pending timer. Mutations remain locked here.
+                self._storage["timers"] = existing
+                raise
+            return True
+
     async def async_run_due_timers(self, now: datetime | None = None) -> list[dict[str, Any]]:
         """Run enabled one-shot timers that are due."""
         current = now or dt_util.now()
@@ -4344,15 +4373,13 @@ class HomeiiFlowRuntime:
             current = current.replace(tzinfo=UTC)
         current_utc = current.astimezone(UTC)
         results: list[dict[str, Any]] = []
-        remaining: list[dict[str, Any]] = []
-        changed = False
         for timer in self.timers():
             if not bool(timer.get("enabled", True)):
-                remaining.append(timer)
                 continue
             ends_at = _parse_utc_datetime(timer.get("ends_at"))
             if ends_at is None or ends_at > current_utc:
-                remaining.append(timer)
+                continue
+            if not await self._async_claim_timer(timer):
                 continue
             try:
                 result = await self.async_execute_timer(timer)
@@ -4367,10 +4394,6 @@ class HomeiiFlowRuntime:
                 }
             self._last_timer_action = result
             results.append(result)
-            changed = True
-        if changed:
-            self._storage["timers"] = remaining
-            await self.async_save()
         return results
 
     async def async_execute_timer(self, timer: dict[str, Any]) -> dict[str, Any]:
