@@ -55,6 +55,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_radio_search)
     websocket_api.async_register_command(hass, websocket_get_context)
     websocket_api.async_register_command(hass, websocket_get_capabilities)
+    websocket_api.async_register_command(hass, websocket_mcp_status)
     websocket_api.async_register_command(hass, websocket_subscribe_music_assistant_events)
     websocket_api.async_register_command(hass, websocket_get_bootstrap)
     websocket_api.async_register_command(hass, websocket_get_required_connections)
@@ -983,6 +984,16 @@ async def websocket_get_capabilities(hass, connection, msg):
         connection.send_result(msg["id"], await _runtime(hass, msg).async_ma_capabilities(msg.get("refresh", False)))
     except Exception as err:
         connection.send_error(msg["id"], getattr(err, "code", "capabilities_failed"), str(err))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "homeii_flow/mcp/status", **BASE_SCHEMA})
+@websocket_api.async_response
+async def websocket_mcp_status(hass, connection, msg):
+    """Read protocol health; this does not grant an agent access to MA."""
+    try:
+        connection.send_result(msg["id"], await _runtime(hass, msg).async_ma_mcp_status())
+    except Exception:
+        connection.send_error(msg["id"], "mcp_status_unavailable", "MCP status is unavailable")
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/radio/search", **BASE_SCHEMA,

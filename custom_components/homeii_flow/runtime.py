@@ -8,6 +8,7 @@ from .player_timing import playback_position_pair
 from .queue_controls import build_queue_switch, build_playback_speed
 from .playback_requests import PlaybackRequests
 from .ma_capabilities import build_capabilities, command_support, discover_capabilities
+from .ma_mcp import probe_mcp
 from .volume_transitions import start_transition, cancel_transition
 from .queue_copy import copy_queue
 
@@ -3482,7 +3483,23 @@ class HomeiiFlowRuntime:
                 raise ValueError("Crossfade is unavailable for the active queue")
         else:
             raise ValueError(f"Unsupported player command: {command}")
-        await self.async_music_assistant_command({"command": api_command, "args": args})
+        async def dispatch():
+            return await self.async_music_assistant_command({"command": api_command, "args": args})
+
+        transport = api_command.rsplit("/", 1)[-1]
+        if api_command.startswith("players/cmd/") and transport in {"play", "pause", "stop", "next", "previous"}:
+            if not hasattr(self, "_playback_requests"):
+                self._playback_requests = PlaybackRequests()
+
+            async def read_player():
+                response = await self.async_music_assistant_command(
+                    {"command": "players/get", "args": {"player_id": player_id}}
+                )
+                return response.get("data", response) if isinstance(response, dict) else response
+
+            await self._playback_requests.transport(player_id, transport, dispatch, read_player)
+        else:
+            await dispatch()
         self._stats_cache = None
         self._bump_snapshot_revision("players", "queue", reason=f"player_command:{command}")
         return {
@@ -4722,6 +4739,27 @@ class HomeiiFlowRuntime:
         self._ma_contract_checks = checks
         self._ma_contract_probe_at = now
         return copy.deepcopy(checks)
+
+    async def async_ma_mcp_status(self) -> dict[str, Any]:
+        """Check the built-in endpoint without creating an MCP grant or running tools."""
+        capabilities = await self.async_ma_capabilities()
+        if capabilities.get("mcp", {}).get("endpoint_path") != "/mcp":
+            return {"status": "manual_setup" if capabilities.get("features", {}).get("mcp") else "not_available"}
+        urls, tokens = self.music_assistant_base_urls(), self.music_assistant_tokens()
+        if not urls or not tokens:
+            return {"status": "not_configured"}
+        identity = (urls[0], tokens[0])
+        cached = getattr(self, "_mcp_status_cache", None)
+        if cached and cached[0] == identity and time.monotonic() - cached[1] < 30:
+            return dict(cached[2])
+        task = getattr(self, "_mcp_status_task", None)
+        if task is None or task.done() or getattr(self, "_mcp_status_identity", None) != identity:
+            task = self.hass.async_create_task(probe_mcp(async_get_clientsession(self.hass), *identity))
+            self._mcp_status_task, self._mcp_status_identity = task, identity
+        result = await asyncio.shield(task)
+        if self._mcp_status_identity == identity:
+            self._mcp_status_cache = (identity, time.monotonic(), result)
+        return dict(result)
 
     async def async_ma_capabilities(self, refresh: bool = False) -> dict[str, Any]:
         """Discover the connected server API without guessing capabilities from versions."""

@@ -17,6 +17,7 @@ exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
 import runpy
 namespace["build_queue_switch"] = runpy.run_path(str(source.parent / "queue_controls.py"))["build_queue_switch"]
 namespace["build_playback_speed"] = runpy.run_path(str(source.parent / "queue_controls.py"))["build_playback_speed"]
+namespace["PlaybackRequests"] = runpy.run_path(str(source.parent / "playback_requests.py"))["PlaybackRequests"]
 Runtime = namespace["HomeiiFlowRuntime"]
 
 class DispatchTests(unittest.IsolatedAsyncioTestCase):
