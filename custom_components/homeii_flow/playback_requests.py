@@ -1,6 +1,43 @@
 """Latest-selection scheduling without replaying or piling up MA mutations."""
 import asyncio
+import copy
 import time
+
+
+def cached_playback_track(uri, caches, current_queue=None):
+    """Reuse a fresh, complete MA track instead of resolving its URI again.
+
+    Only inspect existing response containers, never artwork or arbitrary metadata.
+    MA still validates provider access and availability when enqueuing the item.
+    A miss stays on the native URI path; it must never trigger a speculative read.
+    """
+    now = time.monotonic()
+    roots = [current_queue] if isinstance(current_queue, dict) else []
+    for cache in caches:
+        for record in reversed(list(cache.values())):
+            if record.get("invalidated") or float(record.get("fresh_until") or 0) <= now:
+                continue
+            roots.append(record.get("result"))
+    remaining = 10000
+    for root in roots:
+        pending = [root]
+        while pending and remaining:
+            value = pending.pop()
+            remaining -= 1
+            if isinstance(value, list):
+                pending.extend(value[:remaining])
+            elif isinstance(value, dict):
+                if (value.get("uri") == uri and value.get("media_type") == "track"
+                        and value.get("item_id") and value.get("provider") and value.get("name")
+                        and value.get("available") is not False
+                        and isinstance(value.get("provider_mappings"), list)
+                        and value["provider_mappings"]):
+                    return copy.deepcopy(value)
+                pending.extend(value[key] for key in (
+                    "data", "items", "tracks", "results", "normalized",
+                    "current_item", "next_item", "media_item",
+                ) if isinstance(value.get(key), (dict, list)))
+    return uri
 
 
 class PlaybackSuperseded(RuntimeError):

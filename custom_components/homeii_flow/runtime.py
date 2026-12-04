@@ -6,7 +6,7 @@ from .artwork_lighting import ArtworkLighting
 from .queue_settings import async_queue_settings
 from .player_timing import playback_position_pair
 from .queue_controls import build_queue_switch, build_playback_speed
-from .playback_requests import PlaybackRequests
+from .playback_requests import PlaybackRequests, cached_playback_track
 from .ma_capabilities import build_capabilities, command_support, discover_capabilities
 from .ma_mcp import probe_mcp
 from .volume_transitions import start_transition, cancel_transition
@@ -3345,15 +3345,22 @@ class HomeiiFlowRuntime:
             "next": "next",
             "replace_next": "replace_next",
         }.get(enqueue, "replace")
+        media = media_id
+        if media_type == "track" and not radio_mode:
+            media = cached_playback_track(
+                media_id,
+                [getattr(self, "_media_command_cache", {}), getattr(self, "_library_cache", {})],
+                active_queue,
+            )
         await self.async_music_assistant_command(
             {
                 "command": "player_queues/play_media",
                 "args": {
                     "queue_id": queue_id,
-                    # Match MA's own library action: hand the selected URI to
-                    # its native resolver. Never fetch a complete track list as
-                    # a prerequisite to starting playback.
-                    "media": [media_id],
+                    # MA accepts full items on 2.10 and 2.11. Reusing a track
+                    # already returned by MA avoids another rate-limited metadata
+                    # request. Collections retain native URI resolution.
+                    "media": [media],
                     "option": queue_option,
                     "radio_mode": radio_mode,
                     **{key: payload[key] for key in ("start_item", "sort_by", "sort_field", "sort_direction", "start_position") if payload.get(key) is not None},

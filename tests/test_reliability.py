@@ -443,6 +443,41 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-1]["args"]["media"], ["library://playlist/12"])
         self.assertEqual(calls[-1]["args"]["option"], "replace")
 
+    async def test_track_selection_reuses_full_ma_item_without_provider_lookup(self):
+        track = {"uri": "spotify://track/123", "item_id": "123", "provider": "spotify", "media_type": "track", "name": "Selected song", "provider_mappings": [{"item_id": "123", "provider_instance": "spotify--1", "provider_domain": "spotify"}], "artists": []}
+        self.runtime._media_command_cache = {"search": {"fresh_until": time.monotonic() + 60, "result": {"data": {"tracks": [track]}}}}
+        self.runtime.async_music_assistant_command = AsyncMock(return_value={"data": {"queue_id": "native"}})
+        await self.runtime.async_play_media({"player": "native", "media_id": track["uri"], "media_type": "track"})
+        calls = [call.args[0] for call in self.runtime.async_music_assistant_command.call_args_list]
+        self.assertEqual([call["command"] for call in calls], ["player_queues/get_active_queue", "player_queues/play_media"])
+        self.assertEqual(calls[-1]["args"]["media"], [track])
+        self.assertIsNot(calls[-1]["args"]["media"][0], track)
+
+    async def test_cached_track_never_changes_radio_or_invalidated_selection(self):
+        track = {"uri": "spotify://track/123", "item_id": "123", "provider": "spotify", "media_type": "track", "name": "Selected song", "provider_mappings": [{"item_id": "123"}]}
+        for invalidated, fresh, radio in [(True, 60, False), (False, -1, False), (False, 60, True)]:
+            self.runtime._media_command_cache = {"search": {"invalidated": invalidated, "fresh_until": time.monotonic() + fresh, "result": {"data": [track]}}}
+            self.runtime.async_music_assistant_command = AsyncMock(return_value={"data": {"queue_id": "native"}})
+            await self.runtime.async_play_media({"player": "native", "media_id": track["uri"], "media_type": "track", "radio_mode": radio})
+            self.assertEqual(self.runtime.async_music_assistant_command.call_args.args[0]["args"]["media"], [track["uri"]])
+
+    def test_cached_track_ignores_partial_items_and_never_matches_another_uri(self):
+        find = namespace["cached_playback_track"]
+        uri = "spotify://track/123"
+        item = {"uri": uri, "item_id": "123", "provider": "spotify", "media_type": "track", "name": "Selected song"}
+        cache = {"result": {"fresh_until": time.monotonic() + 60, "result": {"data": [item]}}}
+        self.assertEqual(find(uri, [cache]), uri)
+        item["provider_mappings"] = [{"item_id": "123"}]
+        self.assertEqual(find("spotify://track/other", [cache]), "spotify://track/other")
+        item["available"] = False
+        self.assertEqual(find(uri, [cache]), uri)
+
+    def test_cached_track_can_reuse_current_queue_item_without_a_cached_page(self):
+        item = {"uri": "library://track/1", "item_id": "1", "provider": "library", "media_type": "track", "name": "Song", "provider_mappings": [{"item_id": "a"}]}
+        found = namespace["cached_playback_track"](item["uri"], [], {"current_item": {"media_item": item}})
+        self.assertEqual(found, item)
+        self.assertIsNot(found, item)
+
     async def test_failed_queue_lookup_never_mutates_or_replays_queue(self):
         async def command(payload):
             raise RuntimeError("Queue unavailable")

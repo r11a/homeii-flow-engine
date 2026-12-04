@@ -19,6 +19,7 @@ ns = {**caps, "asyncio": asyncio, "copy": copy, "datetime": datetime, "timedelta
       "HomeiiFlowServiceUnavailable": RuntimeError, "DEFAULT_PROFILE_ID": "default",
       "_clean_string": lambda v: str(v or "").strip(), "_dict_first": lambda d, *keys: next((d[k] for k in keys if d.get(k)), ""),
       "_utc_iso": lambda: "now", "_parse_utc_datetime": lambda _: None, "_safe_id_part": lambda v, default: v or default}
+ns["cached_playback_track"] = runpy.run_path(str(ROOT / "playback_requests.py"))["cached_playback_track"]
 exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])), str(source), "exec"), ns)
 
 
