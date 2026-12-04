@@ -13,6 +13,7 @@ cls.decorator_list = []
 cls.body = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in {"async_send_announcement", "async_transfer_queue", "async_player_command", "async_apply_group", "async_execute_timer", "_async_execute_timer_once", "async_queue_action"}]
 module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])
 namespace = {"asyncio": asyncio,"tts": SimpleNamespace(generate_media_source_id=Mock(return_value="media-source://tts/test")), "_safe_list": lambda value: value if isinstance(value, list) else [], "_utc_iso": lambda: "now", "EVENT_ENGINE_GROUP_APPLY": "group", "SIGNAL_ENGINE_UPDATED": "update", "async_dispatcher_send": lambda *args: None, "DEFAULT_PROFILE_ID": "default", "HomeiiFlowServiceUnavailable": RuntimeError, "_clean_string": lambda v: str(v or "").strip(), "_dict_first": lambda d, *ks: next((d[k] for k in ks if d.get(k)), None)}
+namespace["_LOGGER"] = Mock()
 exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
 import runpy
 namespace["build_queue_switch"] = runpy.run_path(str(source.parent / "queue_controls.py"))["build_queue_switch"]
@@ -115,6 +116,17 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         result = await self.runtime().async_send_announcement({"message": "https://example.test/test.mp3", "players": ["a"]})
         self.assertEqual(result["status"], "accepted")
         self.assertFalse(result["started"])
+
+    async def test_accepted_announcement_survives_history_or_activity_write_failure(self):
+        for method in ("async_record_announcement", "async_record_activity"):
+            with self.subTest(method=method):
+                r = self.runtime()
+                getattr(r, method).side_effect = OSError("Storage unavailable")
+                result = await r.async_send_announcement({"message": "https://example.test/test.mp3", "players": ["a"]})
+                self.assertEqual(result["status"], "accepted")
+                self.assertTrue(result["accepted"])
+                self.assertFalse(result["started"])
+                self.assertEqual(r.async_call_service_response.await_count, 1)
 
     async def test_crossfade_explicitly_unavailable_is_not_sent(self):
         r = self.runtime()

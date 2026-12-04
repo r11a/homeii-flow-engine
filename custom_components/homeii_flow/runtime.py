@@ -5003,7 +5003,7 @@ class HomeiiFlowRuntime:
             failure = HomeiiFlowServiceUnavailable(error_message)
             failure.ma_error_code = getattr(err, "ma_error_code", None)
             failure.uncertain = getattr(err, "uncertain", isinstance(err, TimeoutError))
-            failure.code = {20: "ma_authentication_required", 21: "ma_authentication_failed", 22: "ma_permission_denied", 25: "ma_rate_limited"}.get(failure.ma_error_code, "music_assistant_command_failed")
+            failure.code = getattr(err, "code", None) or {20: "ma_authentication_required", 21: "ma_authentication_failed", 22: "ma_permission_denied", 25: "ma_rate_limited"}.get(failure.ma_error_code, "music_assistant_command_failed")
             raise failure from err
         output = {
             "provider": "music_assistant.authenticated_websocket",
@@ -6685,15 +6685,19 @@ class HomeiiFlowRuntime:
         unconfirmed = any(item.get("status") == "unconfirmed" for item in results)
         sent_all = bool(results) and all(bool(result.get("ok")) for result in results)
         status = "unconfirmed" if unconfirmed else ("accepted" if sent_all else "partial" if sent_any else "failed")
-        announcement = await self.async_record_announcement(
-            {
-                **payload,
-                "players": players,
-                "player": players[0] if len(players) == 1 else str(payload.get("player") or ""),
-                "sent": sent_any,
-                "status": status,
-            }
-        )
+        announcement = {}
+        try:
+            announcement = await self.async_record_announcement(
+                {
+                    **payload,
+                    "players": players,
+                    "player": players[0] if len(players) == 1 else str(payload.get("player") or ""),
+                    "sent": sent_any,
+                    "status": status,
+                }
+            )
+        except Exception:  # noqa: BLE001 - storage must not change an already dispatched result
+            _LOGGER.warning("Could not record announcement history", exc_info=True)
         result = {
             "ok": None if unconfirmed and not sent_any else sent_all,
             "status": status,
@@ -6707,12 +6711,15 @@ class HomeiiFlowRuntime:
             "source_of_truth": "homeii_flow_engine",
             "provider": "homeii_flow.announcement_dispatch",
         }
-        await self.async_record_activity(
-            "announcement_unconfirmed" if unconfirmed else "announcement_sent" if sent_any else "announcement_failed",
-            f"Announcement {status} for {len(players)} player(s)",
-            profile_id=str(payload.get("profile_id") or DEFAULT_PROFILE_ID),
-            data={"players": players, "results": results, "sent": sent_any},
-        )
+        try:
+            await self.async_record_activity(
+                "announcement_unconfirmed" if unconfirmed else "announcement_sent" if sent_any else "announcement_failed",
+                f"Announcement {status} for {len(players)} player(s)",
+                profile_id=str(payload.get("profile_id") or DEFAULT_PROFILE_ID),
+                data={"players": players, "results": results, "sent": sent_any},
+            )
+        except Exception:  # noqa: BLE001 - never encourage replay after an audit write failure
+            _LOGGER.warning("Could not record announcement activity", exc_info=True)
         if not sent_any and not unconfirmed:
             errors = "; ".join(str(item.get("error") or "") for item in results if item.get("error"))
             raise HomeiiFlowServiceUnavailable(errors or "Announcement could not be sent")

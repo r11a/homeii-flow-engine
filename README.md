@@ -4,7 +4,7 @@
 <p align="center"><img alt="Engine 1.1.0" src="https://img.shields.io/badge/Engine-1.1.0-c89b56"><img alt="Home Assistant integration" src="https://img.shields.io/badge/Home_Assistant-custom_integration-41BDF5"><img alt="Stable" src="https://img.shields.io/badge/Status-STABLE-2ea44f"></p>
 <p align="center"><a href="https://github.com/r11a/homeii-music-flow">Music Flow card</a> · <a href="#installation">Installation</a> · <a href="#configuration-fields">Configuration</a> · <a href="#automations-you-can-build">Automations</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="docs/BETA_UPGRADE_HE.md">עברית</a></p>
 
-> **Local 1.2.0 candidate for card 6.2.0.** This checkout has not been published or deployed. See the [candidate notes](RELEASE_NOTES_1.2.0.md) and [Music Assistant capability contract](docs/MA_2_11_CONTRACT.md). The installation instructions below describe earlier published releases.
+> **Local 1.2.0 candidate for card 6.2.0.** Installed on the local test server; not published. See the [candidate notes](RELEASE_NOTES_1.2.0.md) and [Music Assistant capability contract](docs/MA_2_11_CONTRACT.md). The installation instructions below describe earlier published releases.
 
 > [!IMPORTANT]
 > **Required stable pair: Engine `1.1.0` + card `6.1.0`. Install the Engine first.** Updating the card from 5.9.3 before the Engine is a breaking, unsupported order.

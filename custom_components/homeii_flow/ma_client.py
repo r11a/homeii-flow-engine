@@ -64,6 +64,7 @@ class MusicAssistantEventClient:
         self._event_count = 0
         self._pending_commands: dict[str, asyncio.Future[Any]] = {}
         self._partial_results: dict[str, list[Any]] = {}
+        self._pending_playback: dict[str, set[asyncio.Future[Any]]] = {}
         self._send_lock = asyncio.Lock()
         self._ready_event = asyncio.Event()
 
@@ -156,11 +157,28 @@ class MusicAssistantEventClient:
         ws = self._ws
         if not self._authenticated or ws is None or ws.closed:
             raise RuntimeError("Music Assistant WebSocket is not authenticated")
+        guards = [args or {}]
+        guarded = self._guard_pending_playback(command, guards[0])
+        if guarded and self._pending_playback and command.startswith("players/cmd/"):
+            # A follower controls its coordinator's queue. Only while a timed-
+            # out request exists, resolve that mapping before sending controls.
+            # The normal fast path and volume/mute need no extra round trip.
+            player_ids = [(args or {}).get(key) for key in ("player_id", "target_player")]
+            player_ids.extend((args or {}).get("child_player_ids") or [])
+            for player_id in dict.fromkeys(player for player in player_ids if player):
+                queue = await self.async_command(
+                    "player_queues/get_active_queue", {"player_id": player_id},
+                    timeout=max(.001, deadline - asyncio.get_running_loop().time()),
+                )
+                if isinstance(queue, dict) and queue.get("queue_id"):
+                    guards.append({"queue_id": queue["queue_id"]})
+                    self._guard_pending_playback(command, guards[-1])
         message_id = f"homeii_cmd_{int(time.time() * 1000)}_{secrets.token_urlsafe(6)}"
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending_commands[message_id] = future
         self._partial_results[message_id] = []
         dispatch_attempted = False
+        retained = False
         try:
             # One deadline includes lock contention, sending and the MA response.
             async with asyncio.timeout_at(deadline):
@@ -169,6 +187,8 @@ class MusicAssistantEventClient:
                         raise TimeoutError
                     if self._ws is not ws or ws.closed or not self._authenticated:
                         raise RuntimeError("Music Assistant WebSocket connection changed")
+                    for guard in guards:
+                        self._guard_pending_playback(command, guard)
                     dispatch_attempted = True
                     await ws.send_json(
                         {
@@ -177,10 +197,30 @@ class MusicAssistantEventClient:
                             "args": args or {},
                         }
                     )
-                return await asyncio.shield(future)
+                # wait() leaves the response future alive on caller timeout
+                # without orphaning a shield wrapper around a late error.
+                await asyncio.wait({future})
+                return future.result()
+        except asyncio.CancelledError:
+            queue_id = str((args or {}).get("queue_id") or "")
+            if dispatch_attempted and command == "player_queues/play_media" and queue_id and not future.done():
+                self._retain_pending_playback(queue_id, message_id, future)
+                retained = True
+            raise
         except TimeoutError as err:
             failure = RuntimeError(f"Music Assistant command timed out: {command}")
             failure.uncertain = dispatch_attempted
+            queue_id = str((args or {}).get("queue_id") or "")
+            if dispatch_attempted and command == "player_queues/play_media" and queue_id and not future.done():
+                # MA RC1 can hold the queue lock while resolving a dynamic
+                # source beyond our deadline. A local timeout is not a cancel.
+                # Keep its actual reply and reject further queue mutations
+                # instead of stacking obsolete requests behind that lock.
+                self._retain_pending_playback(queue_id, message_id, future)
+                retained = True
+                failure = RuntimeError("Music Assistant is still resolving the previous selection. Check the player before retrying; volume controls remain available.")
+                failure.code = "ma_playback_pending"
+                failure.uncertain = True
             raise failure from err
         except Exception as err:
             # A transport loss after send begins cannot establish whether MA
@@ -188,15 +228,52 @@ class MusicAssistantEventClient:
             # preserving definitive server rejections marked by the receiver.
             failure = RuntimeError(str(err) or f"Music Assistant command failed: {command}")
             failure.ma_error_code = getattr(err, "ma_error_code", None)
+            failure.code = getattr(err, "code", None)
             failure.uncertain = getattr(err, "uncertain", dispatch_attempted)
             raise failure from err
         finally:
+            if not retained:
+                self._pending_commands.pop(message_id, None)
+                self._partial_results.pop(message_id, None)
+                if not future.done():
+                    future.cancel()
+                elif not future.cancelled():
+                    future.exception()  # Consume a disconnect error even if sending failed first.
+
+    def _guard_pending_playback(self, command: str, args: dict[str, Any]) -> bool:
+        """Do not enqueue another mutation behind a timed-out native resolver."""
+        queue_write = command.startswith("player_queues/") and command not in {
+            "player_queues/get", "player_queues/get_active_queue", "player_queues/items", "player_queues/all",
+        }
+        transport_write = command in {
+            f"players/cmd/{name}" for name in ("play", "pause", "stop", "next", "previous", "seek", "group", "group_many", "ungroup")
+        }
+        if not queue_write and not transport_write:
+            return False
+        for key in ("queue_id", "player_id", "source_queue_id", "target_queue_id", "target_player"):
+            pending = self._pending_playback.get(str(args.get(key) or ""))
+            if pending and any(not future.done() for future in pending):
+                failure = RuntimeError("Music Assistant is still resolving the previous selection. This command was not sent; try again after the player responds.")
+                failure.code = "ma_playback_busy"
+                failure.uncertain = False
+                raise failure
+        return True
+
+    def _retain_pending_playback(self, queue_id: str, message_id: str, future: asyncio.Future[Any]) -> None:
+        """Release the guard on the real reply, or when this socket is closed."""
+        pending = self._pending_playback.setdefault(queue_id, set())
+        pending.add(future)
+
+        def completed(done):
+            pending.discard(done)
+            if not pending and self._pending_playback.get(queue_id) is pending:
+                self._pending_playback.pop(queue_id, None)
             self._pending_commands.pop(message_id, None)
             self._partial_results.pop(message_id, None)
-            if not future.done():
-                future.cancel()
-            elif not future.cancelled():
-                future.exception()  # Consume a disconnect error even if sending failed first.
+            if not done.cancelled():
+                done.exception()  # Late errors have no awaiting caller.
+
+        future.add_done_callback(completed)
 
     def snapshot(self) -> dict[str, Any]:
         """Return status without exposing URL credentials."""
@@ -220,6 +297,7 @@ class MusicAssistantEventClient:
             "last_connected_at": self._last_connected_at,
             "last_event_at": self._last_event_at,
             "event_count": self._event_count,
+            "pending_playback_count": sum(not future.done() for pending in self._pending_playback.values() for future in pending),
             "last_error": self._last_error,
         }
 
