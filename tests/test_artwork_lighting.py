@@ -50,6 +50,14 @@ class ArtworkLightingTests(IsolatedAsyncioTestCase):
         restored=Controller(self.runtime)
         self.assertTrue(restored.snapshot()['rules']['media_player.computer']['enabled'])
 
+    async def test_music_assistant_owner_never_dispatches_homeii_light_commands(self):
+        await self.configure()
+        await self.controller.configure({'player':'media_player.computer','owner':'music_assistant'})
+        await self.controller._apply('media_player.computer')
+        self.hass.services.async_call.assert_not_awaited()
+        self.image.assert_not_awaited()
+        self.assertEqual(self.controller.snapshot()['rules']['media_player.computer']['owner'], 'music_assistant')
+
     async def test_disable_during_image_download_never_sends_light_command(self):
         await self.configure()
         async def image():

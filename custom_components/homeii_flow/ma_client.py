@@ -154,6 +154,7 @@ class MusicAssistantEventClient:
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending_commands[message_id] = future
         self._partial_results[message_id] = []
+        dispatch_attempted = False
         try:
             # One deadline includes lock contention, sending and the MA response.
             async with asyncio.timeout_at(deadline):
@@ -162,6 +163,7 @@ class MusicAssistantEventClient:
                         raise TimeoutError
                     if self._ws is not ws or ws.closed or not self._authenticated:
                         raise RuntimeError("Music Assistant WebSocket connection changed")
+                    dispatch_attempted = True
                     await ws.send_json(
                         {
                             "message_id": message_id,
@@ -171,7 +173,9 @@ class MusicAssistantEventClient:
                     )
                 return await asyncio.shield(future)
         except TimeoutError as err:
-            raise RuntimeError(f"Music Assistant command timed out: {command}") from err
+            failure = RuntimeError(f"Music Assistant command timed out: {command}")
+            failure.uncertain = dispatch_attempted
+            raise failure from err
         finally:
             self._pending_commands.pop(message_id, None)
             self._partial_results.pop(message_id, None)
@@ -298,7 +302,9 @@ class MusicAssistantEventClient:
                     or message.get("error_code")
                     or "Music Assistant command failed"
                 )
-                future.set_exception(RuntimeError(details))
+                error = RuntimeError(details)
+                error.ma_error_code = message.get("error_code")
+                future.set_exception(error)
             return True
         result = message.get("result")
         if message.get("partial"):

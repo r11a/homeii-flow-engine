@@ -7,6 +7,7 @@ from .queue_settings import async_queue_settings
 from .player_timing import playback_position_pair
 from .queue_controls import build_queue_switch, build_playback_speed
 from .playback_requests import PlaybackRequests
+from .ma_capabilities import build_capabilities, discover_capabilities
 from .volume_transitions import start_transition, cancel_transition
 from .queue_copy import copy_queue
 
@@ -1254,17 +1255,26 @@ class HomeiiFlowRuntime:
                 or image_type in {"thumb", "thumbnail", "fanart", "logo", "banner", "landscape", "clearart"}
             )
         )
-        # Public station logos can be fetched directly when MA's proxy index is stale.
         direct_path = value.get("path")
-        if path_is_image and value.get("remotely_accessible") and isinstance(direct_path, str) and direct_path.startswith(("https://", "http://")):
-            _append_unique(candidates, direct_path)
-        proxy_value = _dict_first(value, "proxy_id", "image_proxy_id", "media_image_proxy_id")
-        if not proxy_value and path_is_image:
-            proxy_value = value.get("path")
+        direct_source = (
+            direct_path
+            if path_is_image and value.get("remotely_accessible")
+            and isinstance(direct_path, str) and direct_path.startswith(("https://", "http://"))
+            else ""
+        )
+        proxy_id = _dict_first(value, "proxy_id", "image_proxy_id", "media_image_proxy_id")
+        # Spotify's CDN can be unreachable from HA even when MA can serve its cached artwork.
+        prefer_proxy = bool(proxy_id and _clean_string(provider).partition("--")[0] == "spotify")
+        if not prefer_proxy:
+            # Keep direct artwork first for public station logos with a stale MA proxy index.
+            _append_unique(candidates, direct_source)
+        proxy_value = proxy_id or (direct_path if path_is_image else None)
         if proxy_value:
             source = self._normalize_artwork_source(proxy_value, key="image_proxy_id", provider=provider)
             if source:
                 _append_unique(candidates, source)
+        if prefer_proxy:
+            _append_unique(candidates, direct_source)
 
         artwork_keys = (
             "image",
@@ -1435,7 +1445,8 @@ class HomeiiFlowRuntime:
             "queue_service_id": queue_item_id,
             "provider": _clean_string(_dict_first(core, "provider", "provider_instance", "provider_domain") or _dict_first(item, "provider", "provider_instance", "provider_domain")),
             "provider_label": _clean_string(_dict_first(core, "provider_label", "provider_name") or _dict_first(item, "provider_label", "provider_name")),
-            "favorite": bool(_dict_first(core, "favorite", "in_library", "library") or _dict_first(item, "favorite", "in_library", "library")),
+            "favorite": core.get("favorite", item.get("favorite")),
+            "in_library": bool(core.get("in_library", item.get("in_library", False))),
             "resume_position_ms": _dict_first(
                 core,
                 "resume_position_ms",
@@ -2128,6 +2139,7 @@ class HomeiiFlowRuntime:
             "loaded_entries": len(self._entries),
             "required_connections": required_connections or self.required_connections_snapshot(),
             "music_assistant": self._music_assistant_client.snapshot(),
+            "ma_capabilities": copy.deepcopy(getattr(self, "_ma_capabilities", None) or build_capabilities(self._music_assistant_client.snapshot(), None, None, None, None, None)),
             "media_cache": self.library_cache_status(),
         }
 
@@ -2139,6 +2151,8 @@ class HomeiiFlowRuntime:
     ) -> dict[str, Any]:
         """Return one coherent connection and player snapshot for card startup."""
         await self._async_music_assistant_server_info()
+        capability_task = self.hass.async_create_task(self.async_ma_capabilities())
+        capability_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
         player_snapshot = await self.async_players_snapshot()
         await self._async_music_assistant_contract_probe(player_snapshot)
         required_connections = self.required_connections_snapshot()
@@ -2756,6 +2770,7 @@ class HomeiiFlowRuntime:
             "homeii_artwork_url": artwork_url,
             "current_media": media,
             "supported_features": raw.get("supported_features") or [],
+            **{key: raw.get(key) for key in ("synced_to", "group_leader", "active_group", "static_group_members", "can_group_with", "sleep_timer_mode", "sleep_timer_expires_at", "source_list", "playback_method", "active_protocol")},
         }
         return {
             "entity_id": entity_id,
@@ -2784,6 +2799,7 @@ class HomeiiFlowRuntime:
             "volume_level": volume_level,
             "is_volume_muted": attributes["is_volume_muted"],
             "raw_player_id": player_id,
+            **{key: attributes.get(key) for key in ("synced_to", "group_leader", "active_group", "static_group_members", "can_group_with", "supported_features", "sleep_timer_mode", "sleep_timer_expires_at", "source_list", "playback_method")},
         }
 
     async def async_players_snapshot(self) -> dict[str, Any]:
@@ -3325,10 +3341,11 @@ class HomeiiFlowRuntime:
                     "media": [media_id],
                     "option": queue_option,
                     "radio_mode": radio_mode,
+                    **{key: payload[key] for key in ("start_item", "sort_field", "sort_direction", "start_position") if payload.get(key) is not None},
                 },
             }
         )
-        if shuffle:
+        if shuffle and not radio_mode:
             await self.async_music_assistant_command(
                 {
                     "command": "player_queues/shuffle",
@@ -3440,7 +3457,7 @@ class HomeiiFlowRuntime:
         elif command in {"seek", "media_seek"}:
             api_command = "player_queues/seek"
             position = payload.get("seek_position") if payload.get("seek_position") is not None else payload.get("position")
-            args = {"queue_id": await active_queue_id(), "position": max(0, round(float(position)))}
+            args = {"queue_id": await active_queue_id(), "position": max(0, float(position))}
         elif command == "playback_speed":
             queue_id = await active_queue_id()
             current_item = active_queue_snapshot.get("current_item") or {}
@@ -3453,6 +3470,8 @@ class HomeiiFlowRuntime:
             args = {"queue_id": await active_queue_id()}
         elif command in {"autoplay", "autoplay_set", "dont_stop_the_music", "crossfade", "crossfade_set"}:
             api_command, args = build_queue_switch(command, await active_queue_id(), payload)
+            if command.startswith("crossfade") and active_queue_snapshot.get("crossfade_available") is False:
+                raise ValueError("Crossfade is unavailable for the active queue")
         else:
             raise ValueError(f"Unsupported player command: {command}")
         await self.async_music_assistant_command({"command": api_command, "args": args})
@@ -4148,12 +4167,72 @@ class HomeiiFlowRuntime:
             "score": _schedule_morning_score(item),
         }
 
+    async def async_native_timer(self, payload: dict[str, Any], operation: str) -> dict[str, Any]:
+        """Use MA's timer owner; no corresponding local timer is stored or fired."""
+        player = str(payload.get("player") or payload.get("entity_id") or "").strip()
+        timer_id = str(payload.get("timer_id") or payload.get("id") or "")
+        player_id = self._resolve_ma_player_id(player) if player else timer_id.removeprefix("ma:") if timer_id.startswith("ma:") else ""
+        if not player_id:
+            raise ValueError("player is required for a Music Assistant timer")
+        mode = payload.get("mode") or "duration"
+        if mode not in {"duration", "end_of_item", "end_of_chapter"}:
+            raise ValueError("Unsupported sleep timer mode")
+        args = {"player_id": player_id}
+        if operation == "set":
+            if payload.get("action", "stop") != "stop":
+                raise ValueError("Music Assistant sleep timers stop playback")
+            args["mode"] = mode
+            if mode == "duration":
+                seconds = payload.get("seconds")
+                if seconds is None:
+                    minutes = payload.get("minutes", 30)
+                    if type(minutes) is not int:
+                        raise ValueError("Timer minutes must be an integer")
+                    seconds = minutes * 60
+                if type(seconds) is not int or not 1 <= seconds <= 86400:
+                    raise ValueError("Timer seconds must be between 1 and 86400")
+                args["seconds"] = seconds
+            existing = self._storage.get("timers", [])
+            remaining = [timer for timer in existing if self._resolve_ma_player_id(str(timer.get("player") or "")) != player_id]
+            if len(remaining) != len(existing):
+                # Cancel the former owner before dispatch; an uncertain MA response
+                # must never restore a second timer that could stop playback later.
+                self._storage["timers"] = remaining
+                self._stats_cache = None
+                await self.async_save()
+        response = await self.async_music_assistant_command({"command": f"players/sleep_timer/{operation}", "args": args})
+        expiry = response.get("data")
+        enabled = operation == "set" or (operation == "get" and expiry is not None)
+        if operation == "get":
+            # None expiry can also mean a paused end-item timer, so inspect MA's state.
+            state_response = await self.async_music_assistant_command({"command": "players/get", "args": {"player_id": player_id}})
+            state = state_response.get("data") or {}
+            mode = state.get("sleep_timer_mode")
+            enabled = mode is not None or expiry is not None
+        return {"id": f"ma:{player_id}", "scope": "music_assistant", "source_of_truth": "music_assistant", "player": player or player_id, "player_id": player_id, "mode": mode, "action": "stop", "enabled": enabled, "ends_at": datetime.fromtimestamp(expiry, UTC).isoformat() if isinstance(expiry, (int, float)) else None}
+
+    async def async_get_timers(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return stored Engine timers and optionally the selected player's MA timer."""
+        profile_id = payload.get("profile_id")
+        result = {"timers": list(self.timers(profile_id)), "summaries": self.timer_summaries(profile_id), "next_timer": self.next_timer_summary(profile_id)}
+        if payload.get("player"):
+            timer = await self.async_native_timer(payload, "get")
+            result["native_timer"] = timer
+            if timer["enabled"]:
+                result["timers"].append(timer)
+        return result
+
     async def async_set_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Store or update a one-shot timer."""
+        if payload.get("scope") == "music_assistant" or payload.get("mode") in {"end_of_item", "end_of_chapter"}:
+            return await self.async_native_timer(payload, "set" if payload.get("enabled", True) else "clear")
         profile_id = str(payload.get("profile_id") or DEFAULT_PROFILE_ID)
         player = str(payload.get("player") or payload.get("entity_id") or "").strip()
         if not player:
             raise ValueError("player is required")
+
+        if getattr(self, "_ma_capabilities", {}).get("features", {}).get("sleep_timer") is True:
+            await self.async_native_timer({"player": player}, "clear")
 
         ends_at = _parse_utc_datetime(payload.get("ends_at") or payload.get("target_at"))
         if ends_at is None:
@@ -4209,6 +4288,8 @@ class HomeiiFlowRuntime:
 
     async def async_delete_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Delete a one-shot timer by id or player."""
+        if payload.get("scope") == "music_assistant" or str(payload.get("timer_id") or payload.get("id") or "").startswith("ma:"):
+            return await self.async_native_timer(payload, "clear")
         profile_id = str(payload.get("profile_id") or DEFAULT_PROFILE_ID)
         timer_id = str(payload.get("id") or payload.get("timer_id") or "").strip()
         player = str(payload.get("player") or payload.get("entity_id") or "").strip()
@@ -4597,6 +4678,36 @@ class HomeiiFlowRuntime:
         self._ma_contract_probe_at = now
         return copy.deepcopy(checks)
 
+    async def async_ma_capabilities(self, refresh: bool = False) -> dict[str, Any]:
+        """Discover the connected server API without guessing capabilities from versions."""
+        status = self._music_assistant_client.snapshot()
+        identity = (status.get("server_version"), status.get("schema_version"), status.get("last_connected_at"))
+        if not refresh and getattr(self, "_ma_capabilities_identity", None) == identity and time.monotonic() - getattr(self, "_ma_capabilities_at", 0) < 60:
+            return copy.deepcopy(self._ma_capabilities)
+        async def fetch_commands():
+            session = async_get_clientsession(self.hass)
+            for base_url in self._music_assistant_command_base_urls({}):
+                try:
+                    async with session.get(f"{base_url.rstrip('/')}/api-docs/commands.json", timeout=ClientTimeout(total=8, connect=4)) as response:
+                        response.raise_for_status()
+                        commands = await response.json(content_type=None)
+                        if isinstance(commands, list):
+                            return commands
+                except (ClientError, TimeoutError, ValueError):
+                    continue
+            raise HomeiiFlowServiceUnavailable("MA command discovery unavailable")
+        task = getattr(self, "_ma_capabilities_task", None)
+        if task is None or task.done() or getattr(self, "_ma_capabilities_task_identity", None) != identity:
+            task = self.hass.async_create_task(discover_capabilities(self._music_assistant_client, fetch_commands))
+            self._ma_capabilities_task = task
+            self._ma_capabilities_task_identity = identity
+        result = await asyncio.shield(task)
+        if self._ma_capabilities_task is task:
+            self._ma_capabilities = result
+            self._ma_capabilities_identity = identity
+            self._ma_capabilities_at = time.monotonic()
+        return copy.deepcopy(result)
+
     async def async_queue_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Expose supported queue settings without opening the general config API."""
         status = self._music_assistant_client.snapshot()
@@ -4608,8 +4719,12 @@ class HomeiiFlowRuntime:
     def _music_assistant_command_allowed(command: str) -> bool:
         """Allow card playback/media commands while blocking account and server administration."""
         clean = str(command or "").strip().lower()
-        if clean == "info":
+        if clean in {"info", "providers", "providers/manifests", "providers/manifests/get", "providers/invoke_menu_action", "tasks/list", "tasks/get", "share/generate", "share/item"}:
             return True
+        if clean in {"music/bookmarks", "music/set_bookmark", "music/remove_bookmark", "music/favorites/set_item"}:
+            return True
+        if clean.startswith("smart_playlists/"):
+            return clean in {"smart_playlists/list", "smart_playlists/get_rules", "smart_playlists/preview_tracks", "smart_playlists/count_tracks", "smart_playlists/create", "smart_playlists/generate", "smart_playlists/update_rules"}
         if clean.startswith("statistics/"):
             return clean in {
                 "statistics/top_items",
@@ -4621,10 +4736,10 @@ class HomeiiFlowRuntime:
                 "statistics/listening_time",
                 "statistics/play_history",
             }
-        if clean == "music/playlists/add_playlist_tracks":
+        if clean in {f"music/playlists/{name}" for name in ("add_playlist_tracks", "remove_playlist_tracks", "move_playlist_track", "move_playlist_tracks", "create_playlist", "export_playlist", "import_playlist", "migrate_playlist")}:
             return True
         if clean.startswith("ai_radio/"):
-            return clean in {"ai_radio/hosts/list", "ai_radio/queue_dj/status", "ai_radio/queue_dj/set"}
+            return clean in {"ai_radio/hosts/list", "ai_radio/queue_dj/status", "ai_radio/queue_dj/set", "ai_radio/stations/list", "ai_radio/stations/get"}
         if not clean.startswith(
             (
                 "players/",
@@ -4691,6 +4806,7 @@ class HomeiiFlowRuntime:
     async def async_music_assistant_command(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a Music Assistant API command from the Engine server context."""
         command = str(payload.get("command") or "").strip()
+        mutation_revision = getattr(self, "_media_mutation_revision", 0)
         args = payload.get("args")
         if not command:
             raise ValueError("command is required")
@@ -4781,7 +4897,11 @@ class HomeiiFlowRuntime:
                     "last_command": command,
                 }
             )
-            raise HomeiiFlowServiceUnavailable(error_message) from err
+            failure = HomeiiFlowServiceUnavailable(error_message)
+            failure.ma_error_code = getattr(err, "ma_error_code", None)
+            failure.uncertain = getattr(err, "uncertain", isinstance(err, TimeoutError))
+            failure.code = {20: "ma_authentication_required", 21: "ma_authentication_failed", 22: "ma_permission_denied", 25: "ma_rate_limited"}.get(failure.ma_error_code, "music_assistant_command_failed")
+            raise failure from err
         output = {
             "provider": "music_assistant.authenticated_websocket",
             "source_of_truth": "homeii_flow_engine",
@@ -4798,7 +4918,7 @@ class HomeiiFlowRuntime:
                 "last_command": command,
             }
         )
-        if cacheable:
+        if cacheable and mutation_revision == getattr(self, "_media_mutation_revision", 0):
             now = time.monotonic()
             self._media_command_cache[cache_key] = {
                 "fresh_until": now + 15 * 60,
@@ -4816,9 +4936,21 @@ class HomeiiFlowRuntime:
                 )[:64]
                 self._media_command_cache = dict(newest)
             self._schedule_media_cache_save()
-        elif command.strip().lower().startswith("music/favorites/"):
+        elif not cacheable and command.strip().lower() in {
+            "music/favorites/add_item", "music/favorites/remove_item", "music/favorites/set_item",
+            "music/playlists/add_playlist_tracks", "music/playlists/remove_playlist_tracks",
+            "music/playlists/move_playlist_track", "music/playlists/move_playlist_tracks",
+            "music/playlists/create_playlist", "music/playlists/import_playlist", "music/playlists/migrate_playlist",
+            "smart_playlists/create", "smart_playlists/generate", "smart_playlists/update_rules",
+            "player_queues/add_to_playlist",
+        }:
+            self._media_mutation_revision = getattr(self, "_media_mutation_revision", 0) + 1
             self._mark_library_cache_stale()
             self._mark_media_command_cache_stale()
+            self._media_command_cache.clear()
+            # A pre-mutation read may still complete for its original caller,
+            # but a post-mutation read must neither join it nor cache it.
+            self._media_command_inflight.clear()
         return output
 
     @staticmethod
@@ -4957,6 +5089,8 @@ class HomeiiFlowRuntime:
                     if items:
                         return best_response, best_items, attempts
                 except Exception as err:  # noqa: BLE001 - command availability differs across MA versions
+                    if getattr(err, "ma_error_code", None) in {20, 21, 22, 25}:
+                        raise
                     attempts.append(
                         {
                             "provider": "music_assistant.server_command",
@@ -5282,6 +5416,7 @@ class HomeiiFlowRuntime:
             "crossfade_enabled": bool(
                 _dict_first(queue_state, "crossfade_enabled", "crossfade")
             ),
+            "crossfade_available": queue_state.get("crossfade_available") if isinstance(queue_state.get("crossfade_available"), bool) else None,
             "flow_mode": bool(_dict_first(queue_state, "flow_mode", "flow_mode_enabled")),
             "is_dynamic": bool(_dict_first(queue_state, "is_dynamic", "dynamic")),
             "ended": bool(_dict_first(queue_state, "ended", "finished")),
@@ -5331,7 +5466,7 @@ class HomeiiFlowRuntime:
         fields = {"queue_id", "queue_item_id", "queue_service_id", "queue_item_id_trusted", "id", "item_id", "uri",
                   "media_type", "type", "name", "title", "version", "duration", "sort_index", "index", "position",
                   "available", "favorite", "artist", "album_name", "provider", "provider_label", "explicit",
-                  "resume_position_ms", "fully_played", "chapter", "start", "end", "image", "image_url", "homeii_artwork_url"}
+                  "resume_position_ms", "fully_played", "chapter", "chapter_id", "start", "end", "image", "image_url", "homeii_artwork_url"}
         def item(value, depth=0):
             if not isinstance(value, dict) or depth > 4:
                 return value if isinstance(value, (str, int, float, bool, type(None))) else None
@@ -5341,6 +5476,11 @@ class HomeiiFlowRuntime:
                     clean[key] = item(value[key], depth+1)
             if isinstance(value.get("artists"), list):
                 clean["artists"] = [item(artist, depth+1) for artist in value["artists"]]
+            if isinstance(value.get("metadata"), dict) and isinstance(value["metadata"].get("chapters"), list):
+                clean["metadata"] = {"chapters": [item(chapter, depth+1) for chapter in value["metadata"]["chapters"]]}
+            if isinstance(value.get("provider_mappings"), list):
+                clean["provider_mappings"] = [{key: mapping.get(key) for key in ("item_id", "provider_instance", "provider_domain", "available", "in_library")}
+                                              for mapping in value["provider_mappings"] if isinstance(mapping, dict)]
             metadata = value.get("streamdetails", {}).get("stream_metadata") if isinstance(value.get("streamdetails"), dict) else None
             if isinstance(metadata, dict):
                 clean["streamdetails"] = {"stream_metadata": item(metadata, depth+1)}
@@ -6305,8 +6445,29 @@ class HomeiiFlowRuntime:
         results: list[dict[str, Any]] = []
 
         for player in players:
+            service_player = player
+            if self.hass.states.get(player) is None:
+                native_id = self._resolve_ma_player_id(player)
+                parameters = getattr(self, "_ma_capabilities", {}).get("commands", {}).get("players/cmd/play_announcement", {}).get("parameters", [])
+                if not tts_entity and (is_url or "message" in parameters):
+                    args = {"player_id": native_id, "url" if is_url else "message": message}
+                    if announce_volume is not None:
+                        args["volume_level"] = announce_volume
+                    if language and not is_url:
+                        args["language"] = language
+                    try:
+                        await self.async_music_assistant_command({"command": "players/cmd/play_announcement", "args": args})
+                        results.append({"player": player, "player_id": native_id, "ok": True, "status": "accepted", "provider": "music_assistant.server_command:players/cmd/play_announcement"})
+                    except Exception as err:
+                        uncertain = isinstance(err, TimeoutError) or getattr(err, "uncertain", False)
+                        results.append({"player": player, "player_id": native_id, "ok": None if uncertain else False, "status": "unconfirmed" if uncertain else "failed", "provider": "music_assistant.server_command:players/cmd/play_announcement", "error": str(err)})
+                    continue
+                service_player = self._ha_entity_for_ma_player({"player_id": native_id})
+                if not self.hass.states.get(service_player):
+                    results.append({"player": player, "ok": False, "status": "failed", "error": "This player has no Home Assistant entity for the selected TTS engine. Use a Music Assistant TTS engine or an exposed HA player."})
+                    continue
             if is_url:
-                service_data: dict[str, Any] = {"entity_id": player, "url": message}
+                service_data: dict[str, Any] = {"entity_id": service_player, "url": message}
                 if announce_volume is not None:
                     service_data["announce_volume"] = announce_volume
                 try:
@@ -6314,16 +6475,17 @@ class HomeiiFlowRuntime:
                         "music_assistant",
                         "play_announcement",
                         service_data,
-                        target={"entity_id": player},
+                        target={"entity_id": service_player},
                         return_response=False,
                     )
-                    results.append({"player": player, "ok": True, "provider": "music_assistant.play_announcement"})
+                    results.append({"player": player, "ok": True, "status": "accepted", "provider": "music_assistant.play_announcement"})
                 except Exception as err:  # noqa: BLE001 - surfaced in command result
-                    results.append({"player": player, "ok": False, "provider": "music_assistant.play_announcement", "error": str(err)})
+                    results.append({"player": player, "ok": None if isinstance(err, TimeoutError) else False, "status": "unconfirmed" if isinstance(err, TimeoutError) else "failed", "provider": "music_assistant.play_announcement", "error": str(err)})
                 continue
 
             sent = False
             last_error = ""
+            uncertain = False
             if tts_entity and self.hass.services.has_service("tts", "speak"):
                 try:
                     media_id = tts.generate_media_source_id(
@@ -6338,12 +6500,12 @@ class HomeiiFlowRuntime:
                     }
                     await self.async_call_service_response(
                         "media_player", "play_media", service_data,
-                        target={"entity_id": player}, return_response=False,
+                        target={"entity_id": service_player}, return_response=False,
                     )
-                    results.append({"player": player, "ok": True, "provider": "media_player.play_media", "tts_entity": tts_entity})
+                    results.append({"player": player, "ok": True, "status": "accepted", "provider": "media_player.play_media", "tts_entity": tts_entity})
                     sent = True
                 except Exception as err:  # noqa: BLE001 - never replay uncertain audio dispatch
-                    results.append({"player": player, "ok": False, "provider": "media_player.play_media", "error": str(err)})
+                    results.append({"player": player, "ok": None if isinstance(err, TimeoutError) else False, "status": "unconfirmed" if isinstance(err, TimeoutError) else "failed", "provider": "media_player.play_media", "error": str(err)})
                     continue
 
             if sent:
@@ -6351,7 +6513,7 @@ class HomeiiFlowRuntime:
 
             say_service = self._preferred_announcement_say_service(message)
             if say_service:
-                service_data = {"entity_id": player, "message": message, "cache": False}
+                service_data = {"entity_id": service_player, "message": message, "cache": False}
                 if language:
                     service_data["language"] = language
                 try:
@@ -6359,34 +6521,42 @@ class HomeiiFlowRuntime:
                         "tts",
                         say_service,
                         service_data,
-                        target={"entity_id": player},
+                        target={"entity_id": service_player},
                         return_response=False,
                     )
-                    results.append({"player": player, "ok": True, "provider": f"tts.{say_service}"})
+                    results.append({"player": player, "ok": True, "status": "accepted", "provider": f"tts.{say_service}"})
                     sent = True
                 except Exception as err:  # noqa: BLE001 - collected below
                     last_error = str(err)
+                    uncertain = isinstance(err, TimeoutError)
 
             if not sent:
                 results.append({
                     "player": player,
-                    "ok": False,
+                    "ok": None if uncertain else False,
+                    "status": "unconfirmed" if uncertain else "failed",
                     "provider": "tts",
                     "error": last_error or "No compatible TTS service/entity is available.",
                 })
 
         sent_any = any(bool(result.get("ok")) for result in results)
+        unconfirmed = any(item.get("status") == "unconfirmed" for item in results)
         sent_all = bool(results) and all(bool(result.get("ok")) for result in results)
+        status = "unconfirmed" if unconfirmed else ("accepted" if sent_all else "partial" if sent_any else "failed")
         announcement = await self.async_record_announcement(
             {
                 **payload,
                 "players": players,
                 "player": players[0] if len(players) == 1 else str(payload.get("player") or ""),
                 "sent": sent_any,
+                "status": status,
             }
         )
         result = {
-            "ok": sent_all,
+            "ok": None if unconfirmed and not sent_any else sent_all,
+            "status": status,
+            "accepted": sent_any,
+            "started": False,
             "partial": sent_any and not sent_all,
             "sent": sent_any,
             "players": players,
@@ -6396,12 +6566,12 @@ class HomeiiFlowRuntime:
             "provider": "homeii_flow.announcement_dispatch",
         }
         await self.async_record_activity(
-            "announcement_sent" if sent_any else "announcement_failed",
-            f"Announcement {'sent' if sent_any else 'failed'} for {len(players)} player(s)",
+            "announcement_unconfirmed" if unconfirmed else "announcement_sent" if sent_any else "announcement_failed",
+            f"Announcement {status} for {len(players)} player(s)",
             profile_id=str(payload.get("profile_id") or DEFAULT_PROFILE_ID),
             data={"players": players, "results": results, "sent": sent_any},
         )
-        if not sent_any:
+        if not sent_any and not unconfirmed:
             errors = "; ".join(str(item.get("error") or "") for item in results if item.get("error"))
             raise HomeiiFlowServiceUnavailable(errors or "Announcement could not be sent")
         return result
@@ -6419,6 +6589,7 @@ class HomeiiFlowRuntime:
             "language": str(payload.get("language") or "").strip(),
             "target": str(payload.get("target") or "").strip(),
             "sent": bool(payload.get("sent", True)),
+            "status": str(payload.get("status") or ("accepted" if payload.get("sent", True) else "failed")),
             "created_at": _utc_iso(),
         }
         self._storage["announcements"] = [announcement, *self._storage.get("announcements", [])][:25]

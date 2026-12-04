@@ -54,6 +54,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_set_artwork_lighting)
     websocket_api.async_register_command(hass, websocket_radio_search)
     websocket_api.async_register_command(hass, websocket_get_context)
+    websocket_api.async_register_command(hass, websocket_get_capabilities)
     websocket_api.async_register_command(hass, websocket_subscribe_music_assistant_events)
     websocket_api.async_register_command(hass, websocket_get_bootstrap)
     websocket_api.async_register_command(hass, websocket_get_required_connections)
@@ -159,7 +160,7 @@ async def websocket_get_bootstrap(hass: HomeAssistant, connection: ActiveConnect
         )
         connection.send_result(msg["id"], result)
     except Exception as err:  # noqa: BLE001 - handshake failures must be explicit
-        connection.send_error(msg["id"], "bootstrap_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "bootstrap_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/connections/get", **BASE_SCHEMA})
@@ -197,7 +198,7 @@ async def websocket_get_players(hass: HomeAssistant, connection: ActiveConnectio
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_players_snapshot())
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "players_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "players_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/diagnostics/run", **BASE_SCHEMA})
@@ -254,7 +255,7 @@ async def websocket_run_orchestration_once(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_tick_orchestration())
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "orchestration_run_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "orchestration_run_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -270,6 +271,10 @@ async def websocket_run_orchestration_once(
         vol.Optional("media_content_type"): str,
         vol.Optional("enqueue", default="play"): str,
         vol.Optional("radio_mode", default=False): bool,
+        vol.Optional("start_item"): vol.Any(str, dict),
+        vol.Optional("sort_field"): str,
+        vol.Optional("sort_direction"): vol.In(["asc", "desc"]),
+        vol.Optional("start_position"): vol.Coerce(float),
         vol.Optional("verify_playback", default=False): bool,
         vol.Optional("media_name"): str,
         vol.Optional("playlist_name"): str,
@@ -285,7 +290,7 @@ async def websocket_play_media(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_play_media(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "playback_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "playback_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -319,7 +324,7 @@ async def websocket_player_command(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_player_command(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "player_command_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "player_command_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -340,7 +345,7 @@ async def websocket_music_assistant_command(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_music_assistant_command(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "music_assistant_command_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "music_assistant_command_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -366,7 +371,7 @@ async def websocket_get_queue(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_get_queue(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "queue_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "queue_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -393,7 +398,7 @@ async def websocket_queue_action(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_queue_action(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "queue_action_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "queue_action_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -419,7 +424,7 @@ async def websocket_transfer_queue(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_transfer_queue(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "queue_transfer_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "queue_transfer_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -452,7 +457,7 @@ async def websocket_get_library(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_get_library(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "library_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "library_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -474,7 +479,7 @@ async def websocket_get_favorites(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_get_favorites(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "favorites_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "favorites_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -501,7 +506,7 @@ async def websocket_set_favorite(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_set_favorite(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "favorite_mutation_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "favorite_mutation_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -529,7 +534,7 @@ async def websocket_get_search(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_get_search(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "search_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "search_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -553,7 +558,7 @@ async def websocket_apply_group(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_apply_group(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "group_apply_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "group_apply_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/schedules/get", **BASE_SCHEMA})
@@ -614,7 +619,7 @@ async def websocket_set_schedule(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_set_schedule(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "schedule_set_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "schedule_set_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -634,7 +639,7 @@ async def websocket_delete_schedule(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_delete_schedule(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "schedule_delete_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "schedule_delete_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -655,23 +660,17 @@ async def websocket_run_schedule(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_run_schedule_now(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "schedule_run_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "schedule_run_failed"), str(err))
 
 
-@websocket_api.websocket_command({vol.Required("type"): "homeii_flow/timers/get", **BASE_SCHEMA})
-@callback
-def websocket_get_timers(hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]) -> None:
+@websocket_api.websocket_command({vol.Required("type"): "homeii_flow/timers/get", **BASE_SCHEMA, vol.Optional("player"): str})
+@websocket_api.async_response
+async def websocket_get_timers(hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]) -> None:
     """Return stored timers."""
-    runtime = _runtime(hass, msg)
-    profile_id = msg.get(CONF_PROFILE_ID)
-    connection.send_result(
-        msg["id"],
-        {
-            "timers": runtime.timers(profile_id),
-            "summaries": runtime.timer_summaries(profile_id),
-            "next_timer": runtime.next_timer_summary(profile_id),
-        },
-    )
+    try:
+        connection.send_result(msg["id"], await _runtime(hass, msg).async_get_timers(_command_payload(msg)))
+    except Exception as err:
+        connection.send_error(msg["id"], getattr(err, "code", "timers_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -680,6 +679,9 @@ def websocket_get_timers(hass: HomeAssistant, connection: ActiveConnection, msg:
         **BASE_SCHEMA,
         vol.Optional("timer_id"): str,
         vol.Optional("timer_type"): str,
+        vol.Optional("scope"): vol.In(["homeii", "music_assistant"]),
+        vol.Optional("mode"): vol.In(["duration", "end_of_item", "end_of_chapter"]),
+        vol.Optional("seconds"): int,
         vol.Optional("kind"): str,
         vol.Optional("player"): str,
         vol.Optional("entity_id"): str,
@@ -701,13 +703,14 @@ async def websocket_set_timer(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_set_timer(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "timer_set_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "timer_set_failed"), str(err))
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "homeii_flow/timers/delete",
         **BASE_SCHEMA,
+        vol.Optional("scope"): vol.In(["homeii", "music_assistant"]),
         vol.Optional("timer_id"): str,
         vol.Optional("player"): str,
         vol.Optional("entity_id"): str,
@@ -723,7 +726,7 @@ async def websocket_delete_timer(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_delete_timer(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "timer_delete_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "timer_delete_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/volume_rules/get", **BASE_SCHEMA})
@@ -765,7 +768,7 @@ async def websocket_set_volume_rule(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_set_volume_rule(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "volume_rule_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "volume_rule_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -785,7 +788,7 @@ async def websocket_delete_volume_rule(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_delete_volume_rule(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "volume_rule_delete_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "volume_rule_delete_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/volume_rules/clear", **BASE_SCHEMA})
@@ -800,7 +803,7 @@ async def websocket_clear_volume_rules(
         profile_id = str(msg.get(CONF_PROFILE_ID) or "default")
         connection.send_result(msg["id"], await _runtime(hass, msg).async_clear_volume_rules(profile_id))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "volume_rules_clear_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "volume_rules_clear_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/announcements/get", **BASE_SCHEMA})
@@ -859,7 +862,7 @@ async def websocket_set_screensaver(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_set_screensaver_config(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "screensaver_set_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "screensaver_set_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -878,7 +881,7 @@ async def websocket_show_screensaver(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_request_screensaver_show(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "screensaver_show_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "screensaver_show_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -907,7 +910,7 @@ async def websocket_announce(
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).async_send_announcement(_command_payload(msg)))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
-        connection.send_error(msg["id"], "announce_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "announce_failed"), str(err))
 
 
 @websocket_api.websocket_command(
@@ -942,7 +945,7 @@ async def websocket_queue_settings(hass, connection, msg):
         result["can_edit"] = connection.user.is_admin
         connection.send_result(msg["id"], result)
     except Exception as err:  # noqa: BLE001 - explicit command failure
-        connection.send_error(msg["id"], "queue_settings_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "queue_settings_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/lighting/get", **BASE_SCHEMA})
@@ -956,6 +959,7 @@ def websocket_get_artwork_lighting(hass, connection, msg):
     vol.Required("type"): "homeii_flow/lighting/set", **BASE_SCHEMA,
     vol.Required("player"): str, vol.Optional("lights"): [str],
     vol.Optional("enabled"): bool, vol.Optional("brightness"): vol.Coerce(float),
+    vol.Optional("owner"): vol.In(["homeii", "music_assistant"]),
     vol.Optional("transition"): vol.Coerce(float), vol.Optional("cooldown"): vol.Coerce(float),
 })
 @websocket_api.async_response
@@ -964,7 +968,20 @@ async def websocket_set_artwork_lighting(hass, connection, msg):
     try:
         connection.send_result(msg["id"], await _runtime(hass, msg).artwork_lighting.configure(_command_payload(msg)))
     except Exception as err:
-        connection.send_error(msg["id"], "lighting_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "lighting_failed"), str(err))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "homeii_flow/capabilities/get", **BASE_SCHEMA,
+    vol.Optional("refresh", default=False): bool,
+})
+@websocket_api.async_response
+async def websocket_get_capabilities(hass, connection, msg):
+    """Return live MA command, permission and provider capabilities."""
+    try:
+        connection.send_result(msg["id"], await _runtime(hass, msg).async_ma_capabilities(msg.get("refresh", False)))
+    except Exception as err:
+        connection.send_error(msg["id"], getattr(err, "code", "capabilities_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/radio/search", **BASE_SCHEMA,
@@ -976,7 +993,7 @@ async def websocket_radio_search(hass, connection, msg):
     try:
         connection.send_result(msg["id"], await search_stations(_runtime(hass, msg), _command_payload(msg)))
     except Exception as err:
-        connection.send_error(msg["id"], "radio_search_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "radio_search_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/interface/get", **BASE_SCHEMA})
@@ -993,7 +1010,7 @@ async def websocket_set_interface_preferences(hass, connection, msg):
     try:
         connection.send_result(msg["id"], await save_preferences(_runtime(hass, msg), _command_payload(msg)))
     except Exception as err:
-        connection.send_error(msg["id"], "interface_set_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "interface_set_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/wheels/get", **BASE_SCHEMA})
@@ -1011,7 +1028,7 @@ async def websocket_set_wheel_preferences(hass, connection, msg):
         result = await save_wheel_preferences(_runtime(hass, msg), _command_payload(msg), connection.user.id, connection.user.is_admin)
         connection.send_result(msg["id"], result)
     except Exception as err:
-        connection.send_error(msg["id"], "wheel_save_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "wheel_save_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/playlists", **BASE_SCHEMA,
@@ -1028,7 +1045,7 @@ async def websocket_saved_playlists(hass, connection, msg):
         else: result = list_playlists(runtime, msg.get("profile_id") or "default")
         connection.send_result(msg["id"], result)
     except Exception as err:
-        connection.send_error(msg["id"], "saved_playlist_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "saved_playlist_failed"), str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/scenes", **BASE_SCHEMA,
@@ -1057,4 +1074,4 @@ async def websocket_listening_scenes(hass, connection, msg):
         else: result = list_scenes(runtime, msg.get("profile_id") or "default")
         connection.send_result(msg["id"], result)
     except Exception as err:
-        connection.send_error(msg["id"], "scene_failed", str(err))
+        connection.send_error(msg["id"], getattr(err, "code", "scene_failed"), str(err))

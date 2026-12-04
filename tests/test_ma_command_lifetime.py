@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 SOURCE = Path(__file__).resolve().parents[1] / 'custom_components/homeii_flow/ma_client.py'
 tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
 cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MusicAssistantEventClient')
-cls.body = [n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'async_command']
+cls.body = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in {'async_command', '_dispatch_command_response'}]
 ns = dict(asyncio=asyncio, secrets=secrets, time=time)
 module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), cls], type_ignores=[])
 exec(compile(ast.fix_missing_locations(module), str(SOURCE), 'exec'), ns)
@@ -76,3 +76,21 @@ class CommandLifetimeTests(IsolatedAsyncioTestCase):
             await self.client.async_command('players/cmd/play', timeout=0)
         self.client._ws.send_json.assert_not_awaited()
         self.assertFalse(self.client._pending_commands)
+
+    async def test_server_permission_code_survives_the_command_boundary(self):
+        async def respond(payload):
+            self.client._dispatch_command_response({'message_id':payload['message_id'], 'error_code':22, 'details':'Player permission required'})
+        self.client._ws.send_json.side_effect = respond
+        with self.assertRaises(RuntimeError) as caught:
+            await self.client.async_command('players/cmd/play')
+        self.assertEqual(getattr(caught.exception, 'ma_error_code', None), 22)
+
+    async def test_timeout_after_send_reports_uncertain_dispatch(self):
+        with self.assertRaises(RuntimeError) as caught:
+            await self.client.async_command('players/cmd/play_announcement', timeout=.02)
+        self.assertTrue(getattr(caught.exception, 'uncertain', False))
+
+    async def test_timeout_before_send_is_not_uncertain_dispatch(self):
+        with self.assertRaises(RuntimeError) as caught:
+            await self.client.async_command('players/cmd/play_announcement', timeout=0)
+        self.assertFalse(getattr(caught.exception, 'uncertain', False))

@@ -23,6 +23,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_seek_and_speed_target_owning_queue(self):
         for command, payload, api, arguments in (
             ("seek", {"seek_position": 42}, "player_queues/seek", {"position": 42}),
+            ("seek", {"seek_position": 42.25}, "player_queues/seek", {"position": 42.25}),
             ("playback_speed", {"speed": 1.25}, "player_queues/set_playback_speed", {"speed": 1.25}),
         ):
             r = self.runtime()
@@ -47,13 +48,24 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
 
     def runtime(self):
         r = Runtime()
-        r.hass = SimpleNamespace(services=SimpleNamespace(has_service=lambda *args: True))
+        r.hass = SimpleNamespace(services=SimpleNamespace(has_service=lambda *args: True), states=SimpleNamespace(get=lambda _: object()))
         r._announcement_targets = lambda p: p["players"]
         r._preferred_announcement_say_service = lambda _: "google_translate_say"
         r.async_record_announcement = AsyncMock(return_value={"announcement": {}})
         r.async_record_activity = AsyncMock()
         r.async_call_service_response = AsyncMock()
         return r
+
+    async def test_native_only_player_announcement_uses_ma_without_ha_entity(self):
+        r = self.runtime()
+        r.hass.states.get = lambda _: None
+        r._resolve_ma_player_id = lambda _: "native-browser"
+        r._ma_capabilities = {"commands": {"players/cmd/play_announcement": {"parameters": ["message", "url"]}}}
+        r.async_music_assistant_command = AsyncMock(return_value={"data": None})
+        result = await r.async_send_announcement({"message": "Dinner", "players": ["media_player.homeii_browser"], "volume": 20, "language": "he"})
+        r.async_call_service_response.assert_not_awaited()
+        self.assertEqual(r.async_music_assistant_command.call_args.args[0], {"command": "players/cmd/play_announcement", "args": {"player_id": "native-browser", "message": "Dinner", "volume_level": 20, "language": "he"}})
+        self.assertEqual(result["status"], "accepted")
 
     async def test_partial_is_not_full_success(self):
         r = self.runtime()
@@ -66,9 +78,26 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_tts_failure_is_not_replayed(self):
         r = self.runtime()
         r.async_call_service_response.side_effect = asyncio.TimeoutError("uncertain")
-        with self.assertRaises(RuntimeError):
-            await r.async_send_announcement({"message": "test", "players": ["a"], "tts_entity": "tts.test"})
+        result = await r.async_send_announcement({"message": "test", "players": ["a"], "tts_entity": "tts.test"})
+        self.assertEqual(result["status"], "unconfirmed")
+        self.assertIsNone(result["ok"])
+        self.assertFalse(result["sent"])
+        self.assertEqual(r.async_record_announcement.call_args.args[0].get("status"), "unconfirmed")
         self.assertEqual(r.async_call_service_response.await_count, 1)
+
+    async def test_announcement_success_is_accepted_not_claimed_started(self):
+        result = await self.runtime().async_send_announcement({"message": "https://example.test/test.mp3", "players": ["a"]})
+        self.assertEqual(result["status"], "accepted")
+        self.assertFalse(result["started"])
+
+    async def test_crossfade_explicitly_unavailable_is_not_sent(self):
+        r = self.runtime()
+        r._bump_snapshot_revision = Mock()
+        r._resolve_ma_player_id = lambda _: "child"
+        r.async_music_assistant_command = AsyncMock(return_value={"data": {"queue_id": "leader", "crossfade_available": False}})
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            await r.async_player_command({"player": "child", "command": "crossfade", "crossfade_enabled": True})
+        self.assertEqual(r.async_music_assistant_command.await_count, 1)
 
     async def test_tts_language_is_top_level(self):
         r = self.runtime()

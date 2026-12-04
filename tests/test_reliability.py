@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -28,6 +29,9 @@ methods.add("async_transfer_queue")
 methods.update({"async_now_playing_snapshot", "async_get_queue"})
 methods.add("_compact_queue_snapshot")
 methods.add("_async_execute_play_media")
+methods.update({"normalize_media_item", "_mark_library_cache_stale", "_mark_media_command_cache_stale"})
+methods.update({"_artwork_source_candidates", "_looks_like_artwork_source", "_normalize_artwork_source"})
+helpers.add("_append_unique")
 nodes = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
 nodes.extend(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helpers)
 runtime_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HomeiiFlowRuntime")
@@ -37,6 +41,7 @@ nodes.append(runtime_class)
 registry = SimpleNamespace(entities={}, async_get=lambda _: None)
 namespace = {"time": time, "DEFAULT_PROFILE_ID": "default", "asyncio": asyncio, "copy": copy, "Any": Any, "datetime": datetime, "UTC": UTC,
              "HomeiiFlowServiceUnavailable": RuntimeError, "er": SimpleNamespace(async_get=lambda _: registry)}
+namespace["quote"] = quote
 exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(SOURCE), "exec"), namespace)
 exec((ROOT / "custom_components/homeii_flow/player_timing.py").read_text(encoding="utf-8"), namespace)
 exec((ROOT / "custom_components/homeii_flow/playback_requests.py").read_text(encoding="utf-8"), namespace)
@@ -44,6 +49,91 @@ Runtime = namespace["HomeiiFlowRuntime"]
 
 
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    def test_rc1_bridge_admits_scoped_media_actions_without_server_admin(self):
+        for command in ("music/remove_bookmark", "music/playlists/remove_playlist_tracks", "music/playlists/move_playlist_tracks", "providers/invoke_menu_action", "smart_playlists/list", "smart_playlists/create"):
+            self.assertTrue(Runtime._music_assistant_command_allowed(command), command)
+        for command in ("auth/user/delete", "config/providers/save", "logging/get", "music/remove_provider_mapping"):
+            self.assertFalse(Runtime._music_assistant_command_allowed(command), command)
+
+    def test_dislike_is_not_changed_to_like_by_library_membership(self):
+        runtime = Runtime()
+        runtime._media_artists_text = lambda _: ""
+        runtime._proxied_artwork_url = lambda *_: ""
+        for favorite in (False, None):
+            item = runtime.normalize_media_item({"media_item": {"uri": "library://track/8", "favorite": favorite, "in_library": True}})
+            self.assertIs(item["favorite"], favorite)
+            self.assertTrue(item["in_library"])
+
+    async def test_playlist_write_expires_stale_detail_pages_before_readback(self):
+        runtime = Runtime()
+        runtime.hass = SimpleNamespace(async_create_task=asyncio.create_task)
+        runtime._music_assistant_client = SimpleNamespace(snapshot=lambda: {"configured": True}, async_command=AsyncMock(return_value=None))
+        runtime._ma_http_health = {}
+        runtime._library_cache = {}
+        runtime._media_command_cache = {"page": {"fresh_until": 100, "stale_until": 9999999999}}
+        runtime._media_command_inflight = {}
+        runtime._schedule_media_cache_save = Mock()
+        runtime.decorate_artwork_urls = lambda value: value
+        await runtime.async_music_assistant_command({"command": "music/playlists/move_playlist_track", "args": {"db_playlist_id": "1", "from_position": 1, "to_position": 3, "uri": "library://track/8"}})
+        self.assertFalse(runtime._media_command_cache, "Pre-edit detail pages must not be persisted for reuse after restart")
+
+    async def test_play_from_here_keeps_parent_sort_duplicate_position_and_fraction(self):
+        runtime = Runtime()
+        runtime._player_readiness = lambda _: {"ready": True}
+        runtime._resolve_ma_player_id = lambda _: "child"
+        runtime._bump_snapshot_revision = Mock()
+        runtime.async_music_assistant_command = AsyncMock(return_value={"data": {"queue_id": "leader"}})
+        start = {"uri": "library://track/8", "position": 18}
+        await runtime._async_execute_play_media({"player": "child", "media_id": "library://playlist/4", "start_item": start, "sort_field": "position", "sort_direction": "desc", "start_position": 0.25, "radio_mode": True, "enqueue": "shuffle"})
+        self.assertEqual(runtime.async_music_assistant_command.await_count, 2)
+        self.assertEqual(runtime.async_music_assistant_command.call_args.args[0]["args"], {"queue_id": "leader", "media": ["library://playlist/4"], "option": "replace", "radio_mode": True, "start_item": start, "sort_field": "position", "sort_direction": "desc", "start_position": 0.25})
+
+    def test_queue_capability_missing_is_unknown_and_explicit_false_preserved(self):
+        runtime = Runtime()
+        runtime.normalize_media_item = lambda value, **_: value
+        runtime.decorate_artwork_urls = lambda value: value
+        runtime._queue_item_from_player = lambda _: None
+        for value in (False, True, None):
+            raw = {"queue_id": "q", "items": [], "crossfade_enabled": True}
+            if value is not None:
+                raw["crossfade_available"] = value
+            normalized = runtime.normalize_queue_response(raw)
+            self.assertIs(normalized.get("crossfade_available"), value)
+
+    def test_compact_queue_preserves_chapters_and_bookmark_copy_without_credentials(self):
+        result = Runtime._compact_queue_snapshot({"normalized": {"current_item": {"media_item": {
+            "media_type": "audiobook", "resume_position_ms": 2550,
+            "metadata": {"chapters": [{"chapter_id": 2, "name": "Chapter", "start": 2.5, "end": 9.7}], "description": "large"},
+            "provider_mappings": [{"provider_instance": "books--1", "provider_domain": "books", "item_id": "copy", "available": True, "in_library": True, "details": "secret"}],
+        }}}})["normalized"]["current_item"]["media_item"]
+        self.assertEqual(result["metadata"]["chapters"][0]["start"], 2.5)
+        self.assertEqual(result["provider_mappings"][0]["provider_instance"], "books--1")
+        self.assertNotIn("secret", repr(result))
+
+    async def test_permission_or_rate_limit_never_becomes_empty_library_results(self):
+        runtime = Runtime()
+        for code in (22, 25):
+            error = RuntimeError("denied")
+            error.ma_error_code = code
+            runtime.async_music_assistant_command = AsyncMock(side_effect=error)
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                await runtime._try_music_library_command_bridge(media_type="track", limit=50, offset=0, order_by="name", profile_id="default")
+            self.assertEqual(runtime.async_music_assistant_command.await_count, 1)
+
+    def test_spotify_artwork_prefers_music_assistant_proxy(self):
+        runtime = Runtime()
+        image = {
+            "type": "thumb",
+            "provider": "spotify--account",
+            "path": "https://i.scdn.co/image/cover",
+            "remotely_accessible": True,
+            "proxy_id": "a" * 64,
+        }
+        proxy = "/imageproxy/" + image["proxy_id"]
+        self.assertEqual(runtime._artwork_source_candidates({"image": image}), [proxy, image["path"]])
+        self.assertEqual(runtime._artwork_source_candidates({"image": {**image, "proxy_id": ""}}), [image["path"]])
+        self.assertEqual(runtime._artwork_source_candidates({"image": {**image, "provider": "radiobrowser", "path": "https://example.com/logo.png"}}), ["https://example.com/logo.png", proxy])
+
     def test_library_filter_and_typed_sort_reach_music_assistant(self):
         runtime = Runtime()
         attempts = runtime._music_library_command_attempts(
@@ -119,8 +209,8 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
     def test_playlist_append_is_allowed_without_opening_playlist_administration(self):
         self.assertTrue(Runtime._music_assistant_command_allowed("music/playlists/add_playlist_tracks"))
-        self.assertFalse(Runtime._music_assistant_command_allowed("music/playlists/create_playlist"))
-        self.assertFalse(Runtime._music_assistant_command_allowed("music/playlists/remove_playlist_tracks"))
+        self.assertTrue(Runtime._music_assistant_command_allowed("music/playlists/create_playlist"))
+        self.assertTrue(Runtime._music_assistant_command_allowed("music/playlists/remove_playlist_tracks"))
         self.assertFalse(Runtime._music_assistant_command_allowed("config/providers/save"))
 
     async def test_command_waits_for_configured_websocket_authentication(self):

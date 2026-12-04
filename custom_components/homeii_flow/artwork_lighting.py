@@ -99,6 +99,9 @@ class ArtworkLighting:
             raise ValueError("Choose an existing media player")
         rules = self.runtime._storage.setdefault("artwork_lighting", {})
         existing = rules.get(player, {})
+        owner = payload.get("owner", existing.get("owner", "homeii"))
+        if owner not in {"homeii", "music_assistant"}:
+            raise ValueError("Choose HOMEii or Music Assistant as the lighting owner")
         lights = payload.get("lights", existing.get("lights", []))
         if not isinstance(lights, list) or any(not isinstance(light, str) or not light.startswith("light.") or not self.hass.states.get(light) for light in lights):
             raise ValueError("Choose existing light entities")
@@ -108,7 +111,7 @@ class ArtworkLighting:
             raise ValueError("Assign lights before enabling artwork lighting")
         if enabled and any(other != player and rule.get("enabled") and set(lights).intersection(rule.get("lights", [])) for other, rule in rules.items()):
             raise ValueError("A light is already following another player. Disable that mapping first.")
-        rule = {"lights": lights, "enabled": enabled}
+        rule = {"lights": lights, "enabled": enabled, "owner": owner}
         for key, default, lower, upper in (("brightness", 35, 1, 100), ("transition", 3, 0, 120), ("cooldown", 8, 1, 120)):
             value = float(payload.get(key, existing.get(key, default)))
             if not lower <= value <= upper:
@@ -132,7 +135,7 @@ class ArtworkLighting:
 
     def _signature(self, player, rule):
         state = self.hass.states.get(player)
-        if not state or state.state != "playing" or not rule.get("enabled"):
+        if not state or state.state != "playing" or not rule.get("enabled") or rule.get("owner") == "music_assistant":
             return None
         attrs = state.attributes
         volume = attrs.get("volume_level")
