@@ -1021,6 +1021,7 @@ class HomeiiFlowRuntime:
             "last_persist_at": "",
         }
         self._search_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+        self._search_inflight: dict[str, asyncio.Task] = {}
         self._provider_ids_cache: tuple[float, list[str]] = (0.0, [])
         self._ma_http_health: dict[str, Any] = {
             "connected": False,
@@ -1853,6 +1854,9 @@ class HomeiiFlowRuntime:
 
     def async_stop_orchestration(self) -> None:
         """Stop schedule and policy enforcement."""
+        for task in getattr(self, "_search_inflight", {}).values():
+            task.cancel()
+        self._search_inflight = {}
         for player in list(getattr(self, "_volume_transition_tasks", {})):
             cancel_transition(self, player)
         if self._orchestration_unsub is None:
@@ -3286,11 +3290,13 @@ class HomeiiFlowRuntime:
             if not hasattr(self, "_playback_requests"):
                 self._playback_requests = PlaybackRequests()
             return await self._playback_requests.run(
-                self._resolve_ma_player_id(player), lambda: self._async_execute_play_media(payload)
+                self._resolve_ma_player_id(player),
+                lambda: self._async_execute_play_media(payload, defer_verification=True),
+                self._async_verify_playback_result if payload.get("verify_playback") else None,
             )
         return await self._async_execute_play_media(payload)
 
-    async def _async_execute_play_media(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _async_execute_play_media(self, payload: dict[str, Any], *, defer_verification=False) -> dict[str, Any]:
         """Play media through the authoritative MA 2.10 queue API."""
         player = str(payload.get("player") or payload.get("entity_id") or payload.get("selected_player") or "").strip()
         media_id = str(
@@ -3361,29 +3367,9 @@ class HomeiiFlowRuntime:
                     "args": {"queue_id": queue_id, "shuffle_enabled": True},
                 }
             )
-        # Verification follows the authoritative MA queue, including native-only players.
-        # Merely still playing the previous song is not confirmation of this request.
-        verified = False
-        after_snapshot: dict[str, Any] = {}
         self._stats_cache = None
         self._bump_snapshot_revision("players", "queue", reason="play_media")
-        if verify_playback:
-            before_item = before_snapshot.get("current_item") or {}
-            for _ in range(20):
-                response = await self.async_music_assistant_command({"command": "player_queues/get", "args": {"queue_id": queue_id}})
-                after_snapshot = response.get("data") if isinstance(response, dict) else response
-                after_snapshot = after_snapshot if isinstance(after_snapshot, dict) else {}
-                current_item = after_snapshot.get("current_item") or {}
-                changed_item = bool(current_item.get("queue_item_id") and current_item.get("queue_item_id") != before_item.get("queue_item_id"))
-                if after_snapshot.get("state") == "playing" and changed_item:
-                    verified = True
-                    break
-                await asyncio.sleep(0.4)
-            if not verified:
-                raise HomeiiFlowServiceUnavailable(
-                    "Music Assistant accepted the queue command, but the player did not confirm playback."
-                )
-        return {
+        result = {
             "ok": True,
             "player": player,
             "player_id": ma_player_id,
@@ -3392,12 +3378,39 @@ class HomeiiFlowRuntime:
             "media_type": media_type,
             "enqueue": enqueue,
             "provider": "music_assistant.server_command:player_queues/play_media",
-            "verified": verified,
+            "verified": False,
             "readiness": readiness,
             "player_before": before_snapshot,
-            "player_after": after_snapshot,
+            "player_after": {},
             "executed_at": _utc_iso(),
         }
+        if verify_playback and not defer_verification:
+            return await self._async_verify_playback_result(result)
+        return result
+
+    async def _async_verify_playback_result(self, result, check_current=lambda: None):
+        """Bound readback without blocking the next transport intent."""
+        before_item = result["player_before"].get("current_item") or {}
+        try:
+            async with asyncio.timeout(8):
+                for _ in range(54):
+                    check_current()
+                    response = await self.async_music_assistant_command({
+                        "command": "player_queues/get", "args": {"queue_id": result["queue_id"]},
+                    })
+                    check_current()
+                    after = response.get("data") if isinstance(response, dict) else response
+                    after = after if isinstance(after, dict) else {}
+                    item = after.get("current_item") or {}
+                    changed = bool(item.get("queue_item_id") and item.get("queue_item_id") != before_item.get("queue_item_id"))
+                    if after.get("state") == "playing" and changed:
+                        return result | {"verified": True, "player_after": after}
+                    await asyncio.sleep(.15)
+        except TimeoutError:
+            pass
+        raise HomeiiFlowServiceUnavailable(
+            "Music Assistant accepted the queue command, but the player did not confirm playback."
+        )
 
     async def async_player_command(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a player command through the MA 2.10 player API."""
@@ -6161,7 +6174,25 @@ class HomeiiFlowRuntime:
         }
 
     async def async_get_search(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Share identical searches across views without cancellation propagation."""
+        if not hasattr(self, "_search_inflight"):
+            self._search_inflight = {}
+        key = repr(sorted(payload.items()))
+        task = self._search_inflight.get(key)
+        if task is None:
+            task = self.hass.async_create_task(self._async_fetch_search(payload))
+            self._search_inflight[key] = task
+            def finished(completed):
+                if self._search_inflight.get(key) is completed:
+                    self._search_inflight.pop(key, None)
+                if not completed.cancelled():
+                    completed.exception()
+            task.add_done_callback(finished)
+        return copy.deepcopy(await asyncio.shield(task))
+
+    async def _async_fetch_search(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Return Music Assistant search results through the Engine-owned backend path."""
+        mutation_revision = getattr(self, "_media_mutation_revision", 0)
         query = str(
             payload.get("query")
             or payload.get("search")
@@ -6187,6 +6218,7 @@ class HomeiiFlowRuntime:
             )
         )
         cache_key = (
+            profile_id,
             query.lower(),
             limit,
             tuple(media_types),
@@ -6223,17 +6255,29 @@ class HomeiiFlowRuntime:
         }
         if requested_providers:
             args["providers"] = requested_providers
-        response = await self.async_music_assistant_command(
-            {"command": "music/search", "args": args, "profile_id": profile_id}
-        )
+        started = time.perf_counter()
+        rate_limited = False
+        try:
+            response = await self.async_music_assistant_command(
+                {"command": "music/search", "args": args, "profile_id": profile_id}
+            )
+        except Exception as err:
+            if getattr(err, "code", None) != "ma_rate_limited":
+                raise
+            rate_limited = True
+            response = {"data": {}}
         data = response.get("data") if isinstance(response, dict) else response
         normalized = self.normalize_search_response(data, media_types=media_types)
+        # MA's provider soft timeout can look like an empty successful search.
+        # Report the observed delay, never assert that there are no matches.
+        delayed = not library_only and not normalized["items"] and time.perf_counter() - started >= 7.5
+        status = "rate_limited" if rate_limited else "delayed" if delayed else "complete"
         attempts.append(
             {
                 "provider": "music_assistant.server_command",
                 "command": "music/search",
                 "providers": requested_providers or ["library", "all_available_providers"],
-                "ok": True,
+                "ok": not rate_limited and not delayed,
                 "items": len(normalized["items"]),
             }
         )
@@ -6245,16 +6289,20 @@ class HomeiiFlowRuntime:
             "items": normalized["items"],
             "providers": requested_providers,
             "attempts": attempts,
-            "cache": {"hit": False, "ttl": 30},
+            "cache": {"hit": False, "ttl": 30 if library_only else 120},
+            "status": {"state": status},
         }
         # MA can return an empty provider response at its soft timeout while
         # the search continues in the background. Do not mask its late result
         # behind our own negative cache when the user retries.
-        if library_only or normalized["items"]:
+        if status == "complete" and (library_only or normalized["items"]) and mutation_revision == getattr(self, "_media_mutation_revision", 0):
+            ttl = result["cache"]["ttl"]
             self._search_cache[cache_key] = (
-                time.monotonic() + 30,
-                result | {"cache": {"hit": True, "ttl": 30}},
+                time.monotonic() + ttl,
+                result | {"cache": {"hit": True, "ttl": ttl}},
             )
+            if len(self._search_cache) > 128:
+                self._search_cache = dict(sorted(self._search_cache.items(), key=lambda item: item[1][0], reverse=True)[:96])
         else:
             result["cache"]["ttl"] = 0
         return result

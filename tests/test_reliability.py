@@ -28,7 +28,7 @@ methods.update({"_media_type_command_roots", "_music_library_command_attempts", 
 methods.add("async_transfer_queue")
 methods.update({"async_now_playing_snapshot", "async_get_queue"})
 methods.add("_compact_queue_snapshot")
-methods.add("_async_execute_play_media")
+methods.update({"_async_execute_play_media", "_async_verify_playback_result"})
 methods.update({"normalize_media_item", "_mark_library_cache_stale", "_mark_media_command_cache_stale"})
 methods.update({"_artwork_source_candidates", "_looks_like_artwork_source", "_normalize_artwork_source"})
 helpers.add("_append_unique")

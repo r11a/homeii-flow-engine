@@ -9,6 +9,54 @@ PlaybackRequests = runpy.run_path(str(Path(__file__).resolve().parents[1] / "cus
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_does_not_wait_for_media_verification(self):
+        requests = PlaybackRequests()
+        verifying, finish = asyncio.Event(), asyncio.Event()
+        async def verify(result, current):
+            verifying.set()
+            await finish.wait()
+            current()
+            return result
+        media = asyncio.create_task(requests.run('speaker', AsyncMock(return_value='accepted'), verify))
+        await asyncio.wait_for(verifying.wait(), .5)
+        stop = AsyncMock()
+        await asyncio.wait_for(requests.transport('speaker', 'stop', stop, AsyncMock()), .1)
+        stop.assert_awaited_once()
+        finish.set()
+        with self.assertRaisesRegex(RuntimeError, 'newer'):
+            await media
+
+    async def test_stop_discards_media_selections_queued_before_it(self):
+        requests = PlaybackRequests()
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def dispatch():
+            entered.set(); await release.wait()
+        first = asyncio.create_task(requests.run('speaker', dispatch))
+        await entered.wait()
+        second_send = AsyncMock()
+        second = asyncio.create_task(requests.run('speaker', second_send))
+        await asyncio.sleep(0)
+        stop = asyncio.create_task(requests.transport('speaker', 'stop', AsyncMock(), AsyncMock()))
+        await asyncio.sleep(0); release.set()
+        await first
+        with self.assertRaisesRegex(RuntimeError, 'newer'):
+            await second
+        await stop
+        second_send.assert_not_awaited()
+
+    async def test_pause_still_waits_for_native_dispatch_but_not_verification(self):
+        requests = PlaybackRequests()
+        verifying, finish = asyncio.Event(), asyncio.Event()
+        async def verify(result, current):
+            verifying.set(); await finish.wait(); current()
+        media = asyncio.create_task(requests.run('speaker', AsyncMock(), verify))
+        await asyncio.wait_for(verifying.wait(), .5)
+        pause = AsyncMock()
+        await asyncio.wait_for(requests.transport('speaker','pause',pause,AsyncMock(side_effect=[{'state':'playing'},{'state':'paused'}])), .2)
+        pause.assert_awaited_once(); finish.set()
+        with self.assertRaisesRegex(RuntimeError,'newer'):
+            await media
+
     async def test_pause_waits_for_device_after_play_ack_and_is_sent_once(self):
         requests = PlaybackRequests()
         dispatch = AsyncMock()

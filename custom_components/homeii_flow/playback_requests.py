@@ -3,6 +3,10 @@ import asyncio
 import time
 
 
+class PlaybackSuperseded(RuntimeError):
+    code = "playback_superseded"
+
+
 class PlaybackRequests:
     def __init__(self):
         self._latest = {}
@@ -13,7 +17,7 @@ class PlaybackRequests:
         self.pause_confirmation_timeout = 3.0
         self.pause_correction_delay = .75
 
-    async def run(self, player, execute):
+    async def run(self, player, execute, verify=None):
         ticket = object()
         self._latest[player] = ticket
         self._intents[player] = ticket
@@ -21,14 +25,24 @@ class PlaybackRequests:
         try:
             async with lock:
                 if self._latest.get(player) is not ticket:
-                    raise RuntimeError("A newer media selection replaced this request.")
+                    raise PlaybackSuperseded("A newer media selection replaced this request.")
                 # MA has no cancel-message API once a mutation is dispatched.
                 # Serialize it and drop superseded waiters before dispatch,
                 # rather than letting every intermediate selection reach MA.
                 try:
-                    return await execute()
+                    result = await execute()
                 finally:
                     self._started[player] = time.monotonic()
+            # Only the native mutation needs serialization. A slow readback
+            # must not hold Stop/Pause behind an already accepted Play.
+            def check_current():
+                if self._intents.get(player) is not ticket:
+                    raise PlaybackSuperseded("A newer playback command replaced this request.")
+            if verify is not None:
+                check_current()
+                result = await verify(result, check_current)
+                check_current()
+            return result
         finally:
             if self._latest.get(player) is ticket:
                 self._latest.pop(player, None)
@@ -42,6 +56,9 @@ class PlaybackRequests:
         """
         ticket = object()
         self._intents[player] = ticket
+        if command == "stop":
+            # Do not start a queued selection after the user has pressed Stop.
+            self._latest.pop(player, None)
         lock = self._locks.setdefault(player, asyncio.Lock())
         async with lock:
             def check_current():
