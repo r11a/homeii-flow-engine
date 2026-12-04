@@ -42,6 +42,7 @@ registry = SimpleNamespace(entities={}, async_get=lambda _: None)
 namespace = {"time": time, "DEFAULT_PROFILE_ID": "default", "asyncio": asyncio, "copy": copy, "Any": Any, "datetime": datetime, "UTC": UTC,
              "HomeiiFlowServiceUnavailable": RuntimeError, "er": SimpleNamespace(async_get=lambda _: registry)}
 namespace["quote"] = quote
+exec((ROOT / "custom_components/homeii_flow/ma_capabilities.py").read_text(encoding="utf-8"), namespace)
 exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(SOURCE), "exec"), namespace)
 exec((ROOT / "custom_components/homeii_flow/player_timing.py").read_text(encoding="utf-8"), namespace)
 exec((ROOT / "custom_components/homeii_flow/playback_requests.py").read_text(encoding="utf-8"), namespace)
@@ -79,6 +80,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_play_from_here_keeps_parent_sort_duplicate_position_and_fraction(self):
         runtime = Runtime()
+        runtime._ma_capabilities = namespace["build_capabilities"]({}, [{"command": "player_queues/play_media", "parameters": [{"name": key} for key in ("start_item", "sort_field", "sort_direction", "start_position")]}], None, None, [], [])
         runtime._player_readiness = lambda _: {"ready": True}
         runtime._resolve_ma_player_id = lambda _: "child"
         runtime._bump_snapshot_revision = Mock()
@@ -136,6 +138,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
     def test_library_filter_and_typed_sort_reach_music_assistant(self):
         runtime = Runtime()
+        runtime._ma_capabilities = namespace["build_capabilities"]({}, [{"command": "music/artists/library_items", "parameters": [{"name": key} for key in ("sort_field", "sort_direction")]}], None, None, [], [])
         attempts = runtime._music_library_command_attempts(
             media_type="artist", limit=50, offset=100, order_by="name",
             sort_field="name", sort_direction="desc", album_artists_only=True,

@@ -56,6 +56,19 @@ class CommandLifetimeTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.client._pending_commands)
         self.assertFalse(self.client._partial_results)
 
+    async def test_legacy_playlist_stream_combines_partial_chunks_once(self):
+        async def respond(payload):
+            message_id = payload['message_id']
+            for chunk, partial in (([{'uri': 'library://track/1'}], True), ([{'uri': 'library://track/2'}], True), ([], False)):
+                self.client._dispatch_command_response({'message_id': message_id, 'result': chunk, 'partial': partial})
+                if partial:
+                    self.assertFalse(self.client._pending_commands[message_id].done())
+        self.client._ws.send_json.side_effect = respond
+        result = await self.client.async_command('music/playlists/playlist_tracks', {'item_id': '4', 'provider_instance_id_or_domain': 'library'})
+        self.assertEqual(result, [{'uri': 'library://track/1'}, {'uri': 'library://track/2'}])
+        self.assertFalse(self.client._pending_commands)
+        self.assertFalse(self.client._partial_results)
+
     async def test_caller_cancellation_cleans_up_pending_future(self):
         started = asyncio.Event()
         futures = []

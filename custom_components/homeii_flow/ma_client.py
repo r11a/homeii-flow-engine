@@ -17,6 +17,11 @@ from .const import MUSIC_ASSISTANT_SCHEMA_MIN, MUSIC_ASSISTANT_SCHEMA_VALIDATED
 
 _LOGGER = logging.getLogger(__name__)
 
+_CONNECT_TIMEOUT = 10
+_HANDSHAKE_TIMEOUT = 15
+_CLOSE_TIMEOUT = 5
+_RECONNECT_RESET_AFTER = 30
+
 
 def _websocket_url(base_url: str) -> str:
     """Return the Music Assistant WebSocket endpoint for a HTTP base URL."""
@@ -49,6 +54,7 @@ class MusicAssistantEventClient:
         self._generation = 0
         self._connected = False
         self._authenticated = False
+        self._authenticated_at = 0.0
         self._server_version = ""
         self._schema_version: int | None = None
         self._server_id = ""
@@ -176,6 +182,14 @@ class MusicAssistantEventClient:
             failure = RuntimeError(f"Music Assistant command timed out: {command}")
             failure.uncertain = dispatch_attempted
             raise failure from err
+        except Exception as err:
+            # A transport loss after send begins cannot establish whether MA
+            # executed the command. Normalize socket write failures too, while
+            # preserving definitive server rejections marked by the receiver.
+            failure = RuntimeError(str(err) or f"Music Assistant command failed: {command}")
+            failure.ma_error_code = getattr(err, "ma_error_code", None)
+            failure.uncertain = getattr(err, "uncertain", dispatch_attempted)
+            raise failure from err
         finally:
             self._pending_commands.pop(message_id, None)
             self._partial_results.pop(message_id, None)
@@ -220,6 +234,8 @@ class MusicAssistantEventClient:
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - connection errors must never escape setup
+                if self._authenticated and time.monotonic() - self._authenticated_at >= _RECONNECT_RESET_AFTER:
+                    delay = 1
                 self._last_error = str(err)[:300]
                 _LOGGER.warning("Music Assistant event connection failed: %s", self._last_error)
                 self._active_url_index = (self._active_url_index + 1) % len(self._base_urls)
@@ -234,12 +250,33 @@ class MusicAssistantEventClient:
             delay = min(30, delay * 2)
 
     async def _connect_and_listen(self, generation: int) -> None:
-        self._ws = await self._session.ws_connect(
-            _websocket_url(self._base_url),
-            heartbeat=55,
-            compress=15,
-            max_msg_size=0,
-        )
+        try:
+            async with asyncio.timeout(_CONNECT_TIMEOUT):
+                self._ws = await self._session.ws_connect(
+                    _websocket_url(self._base_url),
+                    heartbeat=55,
+                    compress=15,
+                    max_msg_size=0,
+                )
+        except TimeoutError as err:
+            raise RuntimeError("Music Assistant WebSocket connect timed out") from err
+        try:
+            # One deadline covers greeting, auth write and auth response. Unrelated
+            # events or heartbeat pongs must not keep an unauthenticated socket alive.
+            async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+                await self._authenticate(generation)
+        except TimeoutError as err:
+            raise RuntimeError("Music Assistant WebSocket handshake timed out") from err
+
+        while generation == self._generation:
+            message = await self._receive_json()
+            if self._dispatch_command_response(message):
+                continue
+            if "event" in message:
+                self._publish_event(message)
+
+    async def _authenticate(self, generation: int) -> None:
+        """Read the server greeting and authenticate inside the handshake deadline."""
         greeting = await self._receive_json()
         self._server_version = str(greeting.get("server_version") or "")
         schema = greeting.get("schema_version", greeting.get("api_schema_version"))
@@ -276,17 +313,11 @@ class MusicAssistantEventClient:
                     str(message.get("details") or message.get("error") or message.get("error_code"))
                 )
             self._authenticated = True
+            self._authenticated_at = time.monotonic()
             self._ready_event.set()
             self._last_connected_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             self._publish_status()
             break
-
-        while generation == self._generation:
-            message = await self._receive_json()
-            if self._dispatch_command_response(message):
-                continue
-            if "event" in message:
-                self._publish_event(message)
 
     def _dispatch_command_response(self, message: dict[str, Any]) -> bool:
         """Resolve one pending command, including chunked MA list responses."""
@@ -304,6 +335,7 @@ class MusicAssistantEventClient:
                 )
                 error = RuntimeError(details)
                 error.ma_error_code = message.get("error_code")
+                error.uncertain = False
                 future.set_exception(error)
             return True
         result = message.get("result")
@@ -344,11 +376,17 @@ class MusicAssistantEventClient:
     async def _close_ws(self) -> None:
         ws = self._ws
         self._ws = None
+        self._connected = False
+        self._authenticated = False
+        self._authenticated_at = 0.0
         self._ready_event.clear()
+        # Commands cannot receive a response once the socket is detached. Fail
+        # them before network cleanup, including if cleanup itself is cancelled.
+        self._fail_pending_commands("Music Assistant WebSocket disconnected")
         if ws and not ws.closed:
             with contextlib.suppress(Exception):
-                await ws.close()
-        self._fail_pending_commands("Music Assistant WebSocket disconnected")
+                async with asyncio.timeout(_CLOSE_TIMEOUT):
+                    await ws.close()
 
     def _fail_pending_commands(self, reason: str) -> None:
         """Reject commands that cannot receive a response after disconnect."""

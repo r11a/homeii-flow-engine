@@ -191,6 +191,8 @@ SERVICE_PLAY_MEDIA_SCHEMA = vol.Schema(
         vol.Optional("media_type", default="music"): str,
         vol.Optional("enqueue", default="play"): str,
         vol.Optional("radio_mode", default=False): bool,
+        vol.Optional("start_item"): vol.Any(str, dict),
+        vol.Optional("sort_by"): str,
     }
 )
 

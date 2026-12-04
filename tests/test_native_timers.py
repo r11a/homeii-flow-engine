@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+import runpy
 from unittest.mock import AsyncMock
 
 SOURCE = Path(__file__).resolve().parents[1] / "custom_components/homeii_flow/runtime.py"
@@ -12,12 +13,18 @@ tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
 cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "HomeiiFlowRuntime")
 cls.body = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in {"async_set_timer", "async_delete_timer", "async_native_timer", "async_get_timers"}]
 ns = {"datetime": datetime, "timedelta": timedelta, "UTC": UTC, "DEFAULT_PROFILE_ID": "default", "_parse_utc_datetime": lambda _: None, "_utc_iso": lambda: "now", "_safe_id_part": lambda value, default: value or default}
+ns.update(runpy.run_path(str(SOURCE.with_name("ma_capabilities.py"))))
+ns["HomeiiFlowServiceUnavailable"] = RuntimeError
 exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])), str(SOURCE), "exec"), ns)
 
 
 class NativeTimerTests(unittest.IsolatedAsyncioTestCase):
     def runtime(self):
         r = ns["HomeiiFlowRuntime"]()
+        r._ma_capabilities = ns["build_capabilities"]({}, [
+            {"command": f"players/sleep_timer/{operation}", "parameters": [{"name": "player_id"}, {"name": "mode"}, {"name": "seconds"}]}
+            for operation in ("set", "get", "clear")
+        ], None, None, [], [])
         r._resolve_ma_player_id = lambda value: value.removeprefix("media_player.")
         r._storage = {"timers": []}
         r.async_save = AsyncMock()

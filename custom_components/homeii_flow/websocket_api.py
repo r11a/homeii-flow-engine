@@ -272,6 +272,7 @@ async def websocket_run_orchestration_once(
         vol.Optional("enqueue", default="play"): str,
         vol.Optional("radio_mode", default=False): bool,
         vol.Optional("start_item"): vol.Any(str, dict),
+        vol.Optional("sort_by"): str,
         vol.Optional("sort_field"): str,
         vol.Optional("sort_direction"): vol.In(["asc", "desc"]),
         vol.Optional("start_position"): vol.Coerce(float),

@@ -7,7 +7,7 @@ from .queue_settings import async_queue_settings
 from .player_timing import playback_position_pair
 from .queue_controls import build_queue_switch, build_playback_speed
 from .playback_requests import PlaybackRequests
-from .ma_capabilities import build_capabilities, discover_capabilities
+from .ma_capabilities import build_capabilities, command_support, discover_capabilities
 from .volume_transitions import start_transition, cancel_transition
 from .queue_copy import copy_queue
 
@@ -3301,6 +3301,12 @@ class HomeiiFlowRuntime:
         radio_mode = bool(payload.get("radio_mode"))
         if not player or not media_id:
             raise ValueError("player and media_id are required")
+        capabilities = getattr(self, "_ma_capabilities", None)
+        for parameter in ("sort_field", "sort_direction", "start_position"):
+            if payload.get(parameter) is not None and command_support(capabilities, "player_queues/play_media", parameter) is not True:
+                raise ValueError(f"Music Assistant has not advertised playback parameter {parameter}")
+        if payload.get("sort_by") is not None and command_support(capabilities, "player_queues/play_media", "sort_by") is False:
+            raise ValueError("Music Assistant does not support playback parameter sort_by")
         verify_playback = bool(payload.get("verify_playback")) and enqueue in {"play", "replace", "shuffle"}
         readiness = self._player_readiness(player)
         if verify_playback and not readiness.get("ready"):
@@ -3341,7 +3347,7 @@ class HomeiiFlowRuntime:
                     "media": [media_id],
                     "option": queue_option,
                     "radio_mode": radio_mode,
-                    **{key: payload[key] for key in ("start_item", "sort_field", "sort_direction", "start_position") if payload.get(key) is not None},
+                    **{key: payload[key] for key in ("start_item", "sort_by", "sort_field", "sort_direction", "start_position") if payload.get(key) is not None},
                 },
             }
         )
@@ -4177,11 +4183,21 @@ class HomeiiFlowRuntime:
         mode = payload.get("mode") or "duration"
         if mode not in {"duration", "end_of_item", "end_of_chapter"}:
             raise ValueError("Unsupported sleep timer mode")
+        capabilities = getattr(self, "_ma_capabilities", None)
+        command = f"players/sleep_timer/{operation}"
+        if command_support(capabilities, command) is False:
+            raise ValueError("Music Assistant sleep timer command is unavailable or not permitted")
+        # State shape is independent of write permission: a read-only user can
+        # still observe a paused end-item timer whose expiry is None.
+        supports_mode = "mode" in (capabilities or {}).get("commands", {}).get("players/sleep_timer/set", {}).get("parameters", [])
         args = {"player_id": player_id}
         if operation == "set":
             if payload.get("action", "stop") != "stop":
                 raise ValueError("Music Assistant sleep timers stop playback")
-            args["mode"] = mode
+            if mode != "duration" and not supports_mode:
+                raise ValueError("Music Assistant has not advertised sleep timer mode support")
+            if supports_mode:
+                args["mode"] = mode
             if mode == "duration":
                 seconds = payload.get("seconds")
                 if seconds is None:
@@ -4200,10 +4216,10 @@ class HomeiiFlowRuntime:
                 self._storage["timers"] = remaining
                 self._stats_cache = None
                 await self.async_save()
-        response = await self.async_music_assistant_command({"command": f"players/sleep_timer/{operation}", "args": args})
+        response = await self.async_music_assistant_command({"command": command, "args": args})
         expiry = response.get("data")
         enabled = operation == "set" or (operation == "get" and expiry is not None)
-        if operation == "get":
+        if operation == "get" and supports_mode:
             # None expiry can also mean a paused end-item timer, so inspect MA's state.
             state_response = await self.async_music_assistant_command({"command": "players/get", "args": {"player_id": player_id}})
             state = state_response.get("data") or {}
@@ -4215,8 +4231,14 @@ class HomeiiFlowRuntime:
         """Return stored Engine timers and optionally the selected player's MA timer."""
         profile_id = payload.get("profile_id")
         result = {"timers": list(self.timers(profile_id)), "summaries": self.timer_summaries(profile_id), "next_timer": self.next_timer_summary(profile_id)}
-        if payload.get("player"):
-            timer = await self.async_native_timer(payload, "get")
+        if payload.get("player") and command_support(getattr(self, "_ma_capabilities", None), "players/sleep_timer/get") is not False:
+            try:
+                timer = await self.async_native_timer(payload, "get")
+            except (HomeiiFlowServiceUnavailable, RuntimeError, TimeoutError, ValueError) as err:
+                # Optional MA discovery/read must not hide existing Engine timers.
+                # Keep errors explicit so permission/rate failures remain visible.
+                result["native_timer_error"] = {"code": getattr(err, "code", "music_assistant_command_failed"), "ma_error_code": getattr(err, "ma_error_code", None)}
+                return result
             result["native_timer"] = timer
             if timer["enabled"]:
                 result["timers"].append(timer)
@@ -4997,10 +5019,18 @@ class HomeiiFlowRuntime:
         album_artists_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return the exact MA 2.10 library command for one media type."""
+        roots = self._media_type_command_roots(media_type)
+        if not roots:
+            return []
+        command = f"music/{roots[0]}/library_items"
         base_payload: dict[str, Any] = {"limit": limit, "offset": offset}
         if order_by:
             base_payload["order_by"] = order_by
         if sort_field:
+            capabilities = getattr(self, "_ma_capabilities", None)
+            for parameter, value in (("sort_field", sort_field), ("sort_direction", sort_direction)):
+                if value and command_support(capabilities, command, parameter) is not True:
+                    raise ValueError(f"Music Assistant has not advertised library parameter {parameter}")
             base_payload.pop("order_by", None)
             base_payload["sort_field"] = sort_field
             if sort_direction:
@@ -5011,11 +5041,7 @@ class HomeiiFlowRuntime:
             base_payload["favorite"] = True
         if query:
             base_payload["search"] = query
-        roots = self._media_type_command_roots(media_type)
-        if not roots:
-            return []
-        root = roots[0]
-        return [{"command": f"music/{root}/library_items", "payloads": [base_payload]}]
+        return [{"command": command, "payloads": [base_payload]}]
 
     def _normalize_library_command_items(
         self,

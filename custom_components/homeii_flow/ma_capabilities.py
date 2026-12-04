@@ -8,6 +8,16 @@ from __future__ import annotations
 import asyncio
 
 
+def command_support(capabilities, command, parameter=None):
+    """Return verified support, absence, or unknown without a version guess."""
+    if not capabilities or not capabilities.get("discovery", {}).get("commands"):
+        return None
+    entry = capabilities.get("commands", {}).get(command)
+    if not entry or entry.get("permitted") is False:
+        return False
+    return parameter is None or parameter in entry.get("parameters", [])
+
+
 def build_capabilities(server, commands, user, roles, providers, manifests):
     """Normalize only public metadata; never persist auth or provider payloads."""
     discovered = isinstance(commands, list)
@@ -51,7 +61,8 @@ def build_capabilities(server, commands, user, roles, providers, manifests):
             for action in manifest.get("menu_actions", []) if isinstance(action, dict)
         ]
         safe_providers.append(safe)
-    mcp = any(item.get("domain") == "mcp_server" and item.get("available") is not False for item in safe_providers) if isinstance(providers, list) else None
+    mcp_domains = {item.get("domain") for item in safe_providers if item.get("available") is not False} & {"mcp_server", "fastmcp_server"}
+    mcp = bool(mcp_domains) if isinstance(providers, list) else None
     features = {
         "play_from_here": supported("player_queues/play_media", "start_item"),
         "playlist_editing": supported("music/playlists/add_playlist_tracks"),
@@ -73,7 +84,7 @@ def build_capabilities(server, commands, user, roles, providers, manifests):
         "commands": catalog,
         "user": {"role": role, "scopes": scopes, "player_filter": list(user.get("player_filter") or []) if isinstance(user, dict) else [], "provider_filter": list(user.get("provider_filter") or []) if isinstance(user, dict) else []},
         "providers": safe_providers, "features": features,
-        "mcp": {"available": mcp, "endpoint_path": "/mcp" if mcp else None, "execution": "external_client", "authentication": "music_assistant"},
+        "mcp": {"available": mcp, "endpoint_path": "/mcp" if "mcp_server" in mcp_domains else None, "default_endpoint_path": "/mcp/v1" if "fastmcp_server" in mcp_domains else None, "execution": "external_client", "authentication": "music_assistant"},
         "lighting": {"providers": [item for item in safe_providers if item.get("domain") in {"wled", "lifx", "zha"}], "owner_selection": ["homeii", "music_assistant"]},
     }
 
