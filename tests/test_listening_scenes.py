@@ -57,3 +57,31 @@ class SceneTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError): await m.save_scene(r,{"name":"Bad","player":"x","volume":101,"media_id":"library://playlist/1"})
         item=await m.save_scene(r,{"name":"Morning","player":"x","media_id":"library://playlist/1"})
         self.assertFalse((await m.delete_scene(r,{"scene_id":item["id"],"profile_id":"other"}))["deleted"])
+
+    async def test_saved_group_recalls_available_members_without_playing_media(self):
+        r = self.runtime()
+        r._player_snapshot_for_entity = lambda p: {
+            "entity_id": p, "attributes": {"can_group_with": ["second", "offline"]}}
+        r._resolve_ma_player_id = lambda p: p
+        item = await m.save_scene(r, {"kind": "speaker_group", "name": "Downstairs",
+                                      "player": "first", "members": ["second", "offline"]})
+        self.assertEqual(m.list_scenes(r), [])
+        self.assertEqual(m.list_scenes(r, "any", kind="speaker_group"), [item])
+        result = await m.run_scene(r, {"kind": "speaker_group", "scene_id": item["id"]})
+        self.assertEqual(result["missing"], ["offline"])
+        r.async_apply_group.assert_awaited_once_with({"owner": "first", "members": ["second"]})
+        r.async_play_media.assert_not_awaited()
+
+    async def test_recall_uses_available_lead_and_validates_saved_members(self):
+        r = self.runtime()
+        r._player_snapshot_for_entity = lambda p: {
+            "entity_id": p, "attributes": {"can_group_with": ["second", "third"]}}
+        r._resolve_ma_player_id = lambda p: p
+        with self.assertRaisesRegex(ValueError, "Cannot sync"):
+            await m.save_scene(r, {"kind": "speaker_group", "name": "Invalid",
+                                   "player": "offline", "members": ["incompatible"]})
+        item = await m.save_scene(r, {"kind": "speaker_group", "name": "Downstairs",
+                                      "player": "offline", "members": ["second", "third"]})
+        result = await m.run_scene(r, {"kind": "speaker_group", "scene_id": item["id"]})
+        self.assertEqual(result["missing"], ["offline"])
+        r.async_apply_group.assert_awaited_once_with({"owner": "second", "members": ["third"]})

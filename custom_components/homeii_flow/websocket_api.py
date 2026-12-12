@@ -1062,6 +1062,7 @@ async def websocket_saved_playlists(hass, connection, msg):
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/scenes", **BASE_SCHEMA,
     vol.Optional("action", default="list"): vol.In(["list", "save", "run", "delete"]),
+    vol.Optional("kind"): vol.In(["speaker_group"]),
     vol.Optional("scene_id"): str, vol.Optional("name"): str, vol.Optional("player"): str,
     vol.Optional("media_id"): str, vol.Optional("members"): [str], vol.Optional("lights"): [str],
     vol.Optional("volume"): vol.Any(None, vol.All(vol.Coerce(float), vol.Range(min=0,max=100)))})
@@ -1075,15 +1076,15 @@ async def websocket_listening_scenes(hass, connection, msg):
             connection.send_error(msg["id"], "unauthorized", "Only administrators can change shared listening scenes")
             return
         if action == "run" and not connection.user.is_admin:
-            item = next((item for item in list_scenes(runtime, msg.get("profile_id") or "default") if item["id"] == msg.get("scene_id")), None)
+            item = next((item for item in list_scenes(runtime, msg.get("profile_id") or "default", kind=msg.get("kind")) if item["id"] == msg.get("scene_id")), None)
             targets = [item["player"], *item["members"], *item["lights"]] if item else []
             if not item or any(not target.startswith(("media_player.","light.")) or not connection.user.permissions.check_entity(target,"control") for target in targets):
                 connection.send_error(msg["id"], "unauthorized", "Scene targets are not accessible")
                 return
         if action == "save": result = await save_scene(runtime, payload)
-        elif action == "run": result = await run_scene(runtime, payload)
+        elif action == "run": result = await run_scene(runtime, payload, can_remove_speakers=connection.user.is_admin)
         elif action == "delete": result = await delete_scene(runtime, payload)
-        else: result = list_scenes(runtime, msg.get("profile_id") or "default")
+        else: result = list_scenes(runtime, msg.get("profile_id") or "default", kind=msg.get("kind"))
         connection.send_result(msg["id"], result)
     except Exception as err:
         connection.send_error(msg["id"], getattr(err, "code", "scene_failed"), str(err))

@@ -1822,6 +1822,7 @@ class HomeiiFlowRuntime:
                     "wheel_preferences": stored.get("wheel_preferences") if isinstance(stored.get("wheel_preferences"), dict) else {},
                     "saved_playlists": stored.get("saved_playlists") if isinstance(stored.get("saved_playlists"), dict) else {},
                     "listening_scenes": stored.get("listening_scenes") if isinstance(stored.get("listening_scenes"), dict) else {},
+                    "speaker_groups": stored.get("speaker_groups") if isinstance(stored.get("speaker_groups"), dict) else {},
                     "screensaver": stored.get("screensaver") if isinstance(stored.get("screensaver"), dict) else {},
                     "artwork_lighting": stored.get("artwork_lighting") if isinstance(stored.get("artwork_lighting"), dict) else {},
                 }

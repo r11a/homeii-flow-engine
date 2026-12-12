@@ -41,6 +41,7 @@ CAPABILITIES = {
     "wheel_preferences": True,
     "saved_playlists": True,
     "listening_scenes": True,
+    "saved_speaker_groups": True,
     "radio_directory": True,
     "context": True,
     "bootstrap_snapshot": True,
