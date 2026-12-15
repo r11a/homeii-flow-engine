@@ -16,6 +16,7 @@ import asyncio
 import copy
 import hashlib
 import logging
+import secrets
 import time
 
 from collections.abc import Callable
@@ -998,6 +999,7 @@ class HomeiiFlowRuntime:
         self._playback_stats_is_syncing = False
         self._artwork_sources: dict[str, tuple[str, float]] = {}
         self._artwork_source_tokens: dict[str, str] = {}
+        self._external_artwork_sources: set[str] = set()
         self._artwork_content_cache: dict[str, tuple[float, bytes, str]] = {}
         self._library_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._library_inflight: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
@@ -1120,16 +1122,34 @@ class HomeiiFlowRuntime:
                 self._queue_cache.pop(oldest_key, None)
         return result
 
-    def register_artwork_source(self, source: Any) -> str:
-        """Register an artwork source and return an opaque, HA-local URL."""
+    def register_artwork_source(self, source: Any, *, external: bool = False) -> str:
+        """Register an artwork source and return an opaque, HA-local URL.
+
+        The token is a keyed hash: stable across restarts for one installation, but
+        not computable without the installation's secret key. The item artwork route
+        is served without authentication, so knowing an artwork URL must not be enough
+        to make Home Assistant fetch it. ``external`` marks third-party URLs (for example
+        Radio Browser favicons), which the proxy only fetches from public addresses.
+        """
         clean = str(source or "").strip()
         if not clean or clean.startswith(("data:", "blob:")):
             return ""
         if clean.startswith("/api/homeii_flow/artwork/item/"):
             return clean
+        if external:
+            self._external_artwork_sources.add(clean)
+            if len(self._external_artwork_sources) > 5000:
+                self._external_artwork_sources.intersection_update(
+                    source for source, _ in self._artwork_sources.values()
+                )
+                self._external_artwork_sources.add(clean)
         token = self._artwork_source_tokens.get(clean, "")
         if not token or token not in self._artwork_sources:
-            token = hashlib.blake2s((getattr(self, "_storage_namespace", "") + clean).encode("utf-8"), digest_size=18).hexdigest()
+            token = hashlib.blake2s(
+                (getattr(self, "_storage_namespace", "") + clean).encode("utf-8"),
+                key=self._artwork_token_key(),
+                digest_size=18,
+            ).hexdigest()
             self._artwork_source_tokens[clean] = token
         self._artwork_sources[token] = (clean, time.monotonic() + 7 * 24 * 60 * 60)
         if len(self._artwork_sources) > 5000:
@@ -1160,6 +1180,18 @@ class HomeiiFlowRuntime:
             return ""
         self._artwork_sources[clean_token] = (source, time.monotonic() + 7 * 24 * 60 * 60)
         return source
+
+    def _artwork_token_key(self) -> bytes:
+        """Return this installation's secret artwork token key, creating it once."""
+        key = self._storage.get("artwork_token_key")
+        if not isinstance(key, str) or len(key) != 64:
+            key = secrets.token_hex(32)
+            self._storage["artwork_token_key"] = key
+        return bytes.fromhex(key)
+
+    def artwork_source_is_external(self, source: str) -> bool:
+        """Return whether an artwork source came from a third-party directory."""
+        return str(source or "").strip() in self._external_artwork_sources
 
     def cached_artwork_content(self, source: str) -> tuple[bytes, str] | None:
         """Return recently fetched artwork without another MA round trip."""
@@ -1826,8 +1858,15 @@ class HomeiiFlowRuntime:
                     "speaker_groups": stored.get("speaker_groups") if isinstance(stored.get("speaker_groups"), dict) else {},
                     "screensaver": stored.get("screensaver") if isinstance(stored.get("screensaver"), dict) else {},
                     "artwork_lighting": stored.get("artwork_lighting") if isinstance(stored.get("artwork_lighting"), dict) else {},
+                    "artwork_token_key": stored.get("artwork_token_key") if isinstance(stored.get("artwork_token_key"), str) else "",
                 }
             )
+        stored_token_key = stored.get("artwork_token_key") if isinstance(stored, dict) else None
+        self._artwork_token_key()
+        if self._storage.get("artwork_token_key") != stored_token_key:
+            # Persist a new key before the media cache re-registers artwork, so URLs
+            # stay stable across restarts.
+            await self._store.async_save(self._storage)
         await self._async_load_media_cache()
         self.artwork_lighting.start()
 
