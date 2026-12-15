@@ -6,7 +6,7 @@ from .artwork_lighting import ArtworkLighting
 from .queue_settings import async_queue_settings
 from .player_timing import playback_position_pair
 from .queue_controls import build_queue_switch, build_playback_speed
-from .playback_requests import PlaybackRequests, cached_playback_track
+from .playback_requests import PlaybackRequests, cached_playback_track, spotify_playlist_probe
 from .ma_capabilities import build_capabilities, command_support, discover_capabilities
 from .ma_mcp import probe_mcp
 from .volume_transitions import start_transition, cancel_transition
@@ -1002,6 +1002,7 @@ class HomeiiFlowRuntime:
         self._library_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._library_inflight: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
         self._queue_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._snapshot_reads: dict[tuple[Any, ...], asyncio.Task] = {}
         self._queue_inflight: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
         self._media_command_cache: dict[str, dict[str, Any]] = {}
         self._media_command_inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
@@ -1855,6 +1856,12 @@ class HomeiiFlowRuntime:
 
     def async_stop_orchestration(self) -> None:
         """Stop schedule and policy enforcement."""
+        for task in list(getattr(self, "_snapshot_reads", {}).values()):
+            task.cancel()
+        self._snapshot_reads = {}
+        for task in list(getattr(self, "_queue_inflight", {}).values()):
+            task.cancel()
+        self._queue_inflight = {}
         for task in getattr(self, "_search_inflight", {}).values():
             task.cancel()
         self._search_inflight = {}
@@ -2809,22 +2816,46 @@ class HomeiiFlowRuntime:
             **{key: attributes.get(key) for key in ("synced_to", "group_leader", "active_group", "static_group_members", "can_group_with", "supported_features", "sleep_timer_mode", "sleep_timer_expires_at", "source_list", "playback_method")},
         }
 
+    async def _share_snapshot_read(self, scope, fetch):
+        """Share only concurrent reads on this runtime and state revision."""
+        revisions = self._snapshot_revisions
+        key = (scope, revisions["players"], revisions["queue"])
+        task = self._snapshot_reads.get(key)
+        if task is not None and not task.done():
+            self._media_cache_metrics["coalesced"] += 1
+            return copy.deepcopy(await asyncio.shield(task))
+        task = self.hass.async_create_task(fetch())
+        self._snapshot_reads[key] = task
+
+        def finish(done):
+            if self._snapshot_reads.get(key) is done:
+                self._snapshot_reads.pop(key, None)
+            if not done.cancelled():
+                done.exception()  # owner may have disconnected
+
+        task.add_done_callback(finish)
+        return await asyncio.shield(task)
+
     async def async_players_snapshot(self) -> dict[str, Any]:
         """Return the authoritative MA 2.10 player catalog."""
-        response = await self.async_music_assistant_command(
-            {
+        return await self._share_snapshot_read("catalog", self._read_players_snapshot)
+
+    async def _read_players_snapshot(self) -> dict[str, Any]:
+        revision = self._snapshot_revisions["players"]
+        response, queue_response = await asyncio.gather(
+            self.async_music_assistant_command({
                 "command": "players/all",
                 "args": {
                     "return_unavailable": True,
                     "return_disabled": False,
                     "return_protocol_players": False,
                 },
-            }
+            }),
+            self.async_music_assistant_command({"command": "player_queues/all", "args": {}}),
         )
         raw_players = response.get("data") if isinstance(response, dict) else response
         if not isinstance(raw_players, list):
             raise HomeiiFlowServiceUnavailable("Music Assistant returned an invalid player catalog.")
-        queue_response = await self.async_music_assistant_command({"command": "player_queues/all", "args": {}})
         queues = queue_response.get("data") if isinstance(queue_response, dict) else queue_response
         if not isinstance(queues, list):
             raise HomeiiFlowServiceUnavailable("Music Assistant returned an invalid queue catalog.")
@@ -2845,12 +2876,12 @@ class HomeiiFlowRuntime:
             for player in (self._normalize_ma_player(raw, queue=queues_by_id.get(raw["active_queue"])) for raw in resolved_players)
             if player
         ]
-        self._ma_players_by_entity = {
+        by_entity = {
             _clean_string(player.get("entity_id")): player
             for player in players
             if _clean_string(player.get("entity_id"))
         }
-        self._ma_players_by_id = {
+        by_id = {
             _clean_string(player.get("raw_player_id") or player.get("mass_player_id")): player
             for player in players
             if _clean_string(player.get("raw_player_id") or player.get("mass_player_id"))
@@ -2865,11 +2896,14 @@ class HomeiiFlowRuntime:
             mapped_members = []
             if native_members or raw.get("synced_to"):
                 for member_id in dict.fromkeys([leader_id, *native_members, native_id]):
-                    member = self._ma_players_by_id.get(_clean_string(member_id))
+                    member = by_id.get(_clean_string(member_id))
                     if member and member.get("entity_id"):
                         mapped_members.append(member["entity_id"])
             player["group_members"] = mapped_members
             player["attributes"]["group_members"] = mapped_members
+        if revision == self._snapshot_revisions["players"]:
+            self._ma_players_by_entity = by_entity
+            self._ma_players_by_id = by_id
         self._ma_http_health.update(
             {
                 "connected": True,
@@ -2884,7 +2918,7 @@ class HomeiiFlowRuntime:
             "players": players,
             "music_assistant_players": players,
             "music_assistant_count": len(players),
-            "snapshot": self._snapshot_meta("players", identity="music_assistant"),
+            "snapshot": self._snapshot_meta("players", identity="music_assistant", revision=revision),
         }
 
     @staticmethod
@@ -3284,20 +3318,34 @@ class HomeiiFlowRuntime:
             "generated_at": _utc_iso(),
         }
 
-    async def async_play_media(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def async_play_media(self, payload: dict[str, Any], *, configure_player=None) -> dict[str, Any]:
         """Keep only the latest pending immediate selection for each player."""
         player = str(payload.get("player") or payload.get("entity_id") or payload.get("selected_player") or "").strip()
         if player and str(payload.get("enqueue") or "play") in {"play", "replace", "shuffle"}:
             if not hasattr(self, "_playback_requests"):
                 self._playback_requests = PlaybackRequests()
+            prepare = None
+            if command_support(getattr(self, "_ma_capabilities", None), "music/playlists/playlist_tracks", "limit"):
+                probe = spotify_playlist_probe(payload, getattr(self, "_library_cache", {}))
+                if probe:
+                    async def prepare():
+                        await self._playback_requests.prepare_playlist(probe, self.async_music_assistant_command)
+
+            async def execute(check):
+                # A scene must not regroup rooms or change volume for a failed read.
+                if configure_player is not None:
+                    await configure_player()
+                return await self._async_execute_play_media(payload, defer_verification=True, before_send=check)
+
             return await self._playback_requests.run(
                 self._resolve_ma_player_id(player),
-                lambda: self._async_execute_play_media(payload, defer_verification=True),
+                execute,
                 self._async_verify_playback_result if payload.get("verify_playback") else None,
+                guarded=True, prepare=prepare,
             )
         return await self._async_execute_play_media(payload)
 
-    async def _async_execute_play_media(self, payload: dict[str, Any], *, defer_verification=False) -> dict[str, Any]:
+    async def _async_execute_play_media(self, payload: dict[str, Any], *, defer_verification=False, before_send=None) -> dict[str, Any]:
         """Play media through the authoritative MA 2.10 queue API."""
         player = str(payload.get("player") or payload.get("entity_id") or payload.get("selected_player") or "").strip()
         media_id = str(
@@ -3331,6 +3379,10 @@ class HomeiiFlowRuntime:
             }
         )
         active_queue = queue_response.get("data") if isinstance(queue_response, dict) else queue_response
+        if before_send is not None:
+            # The user may have chosen different content or pressed Stop while
+            # MA was resolving the active group. Never dispatch an obsolete play.
+            before_send()
         if isinstance(active_queue, dict):
             before_snapshot = copy.deepcopy(active_queue)
         queue_id = _clean_string(
@@ -4039,6 +4091,7 @@ class HomeiiFlowRuntime:
                                 "media_id": media_id,
                                 "media_type": media_type,
                                 "enqueue": schedule.get("enqueue") or "play",
+                                "_scheduled_playback": True,
                                 "radio_mode": bool(schedule.get("radio_mode")),
                                 "verify_playback": True,
                             }
@@ -4920,6 +4973,8 @@ class HomeiiFlowRuntime:
             args = {}
         if not isinstance(args, dict):
             raise ValueError("args must be a dictionary")
+        if command == "player_queues/play_index" and hasattr(self, "_playback_requests"):
+            self._playback_requests.cancel_preparation(args.get("queue_id"))
         cacheable = self._music_assistant_command_cacheable(command)
         cache_key = self._music_assistant_command_cache_key(command, args) if cacheable else ""
         cache_worker = bool(payload.get("_homeii_cache_worker"))
@@ -5022,6 +5077,11 @@ class HomeiiFlowRuntime:
                 "last_command": command,
             }
         )
+        # Some providers return an empty first page after exhausting their
+        # retry budget. Do not pin that transient failure for the cache TTL.
+        if cacheable and command == "music/playlists/playlist_tracks" and not result:
+            self._media_command_cache.pop(cache_key, None)
+            cacheable = False
         if cacheable and mutation_revision == getattr(self, "_media_mutation_revision", 0):
             now = time.monotonic()
             self._media_command_cache[cache_key] = {
@@ -5618,11 +5678,19 @@ class HomeiiFlowRuntime:
         if not entity_id:
             raise ValueError("entity_id is required")
         player_id = self._resolve_ma_player_id(entity_id)
+        return await self._share_snapshot_read(("now", player_id), lambda: self._read_now_playing(player_id))
+
+    async def _read_now_playing(self, player_id: str) -> dict[str, Any]:
         response = await self.async_music_assistant_command({
             "command": "player_queues/get_active_queue", "args": {"player_id": player_id},
         })
         active = response.get("data", response) if isinstance(response, dict) else response
         queue_id = _clean_string(active.get("queue_id")) if isinstance(active, dict) else ""
+        # Some MA versions return the full PlayerQueue; others only identify it.
+        if (queue_id and active.get("state") and "items" in active
+                and "current_index" in active and "elapsed_time" in active
+                and (active.get("current_item") or active.get("items") == 0)):
+            return {"state_only": True, "queue_state": self.decorate_artwork_urls(dict(active))}
         queue_id = queue_id or player_id
         response = await self.async_music_assistant_command({
             "command": "player_queues/get", "args": {"queue_id": queue_id},
@@ -5661,7 +5729,7 @@ class HomeiiFlowRuntime:
 
         limit_before = bounded_int("limit_before", 50, 0, 250)
         limit_after = bounded_int("limit_after", 450, 50, 450)
-        cache_key = (entity_id, queue_id, limit_before, limit_after)
+        cache_key = (entity_id, queue_id, limit_before, limit_after, profile_id, include_diagnostics)
         singleflight_owner = bool(payload.get("_singleflight_owner"))
         if not singleflight_owner:
             cached = self._queue_cache.get(cache_key)
@@ -5673,18 +5741,23 @@ class HomeiiFlowRuntime:
                 response = copy.deepcopy(cached["result"])
                 response["cache"] = {"hit": True, "source": "engine_queue_memory", "ttl": 2}
                 return response
-            existing_task = self._queue_inflight.get(cache_key)
-            if existing_task is not None:
+            flight = (cache_key, request_revision)
+            existing_task = self._queue_inflight.get(flight)
+            if existing_task is not None and not existing_task.done():
                 return copy.deepcopy(await asyncio.shield(existing_task))
             foreground_task = self.hass.async_create_task(
                 self.async_get_queue({**payload, "_singleflight_owner": True})
             )
-            self._queue_inflight[cache_key] = foreground_task
-            try:
-                return copy.deepcopy(await asyncio.shield(foreground_task))
-            finally:
-                if self._queue_inflight.get(cache_key) is foreground_task and foreground_task.done():
-                    self._queue_inflight.pop(cache_key, None)
+            self._queue_inflight[flight] = foreground_task
+
+            def finished(task):
+                if self._queue_inflight.get(flight) is task:
+                    self._queue_inflight.pop(flight, None)
+                if not task.cancelled():
+                    task.exception()
+
+            foreground_task.add_done_callback(finished)
+            return copy.deepcopy(await asyncio.shield(foreground_task))
         attempts: list[dict[str, Any]] = []
         bridge_results = await self._try_music_queue_command_bridge(
             entity_id=entity_id,

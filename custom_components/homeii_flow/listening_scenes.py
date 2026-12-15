@@ -136,8 +136,11 @@ async def run_scene(runtime, payload, *, can_remove_speakers=True):
     if any(lock.locked() for lock in target_locks): raise ValueError("A scene is already starting on one of these players")
     for lock in target_locks: await lock.acquire()
     try:
-        completed=[];step="group"
-        try:
+        completed=[];step="playback"
+
+        async def configure_player():
+            nonlocal step
+            step="group"
             if item["members"]:
                 await runtime.async_apply_group({"owner":player,"members":item["members"]})
                 completed.append(step)
@@ -147,17 +150,28 @@ async def run_scene(runtime, payload, *, can_remove_speakers=True):
                     await runtime.async_player_command({"player":target,"command":"volume","volume_level":item["volume"]/100})
                 completed.append(step)
             step="playback"
-            response=await runtime.async_play_media({"player":player,"media_id":item["media_id"],"enqueue":"replace","profile_id":profile})
+
+        try:
+            response=await runtime.async_play_media(
+                {"player":player,"media_id":item["media_id"],"enqueue":"replace","profile_id":profile},
+                configure_player=configure_player,
+            )
             if isinstance(response,dict) and response.get("ok") is False:
                 raise ValueError("Music Assistant did not accept playback")
             completed.append(step)
             step="lighting"
             if item["lights"]:
-                await runtime.artwork_lighting.configure({"player":player,"lights":item["lights"],"enabled":True})
+                await runtime.artwork_lighting.configure({"player":player,"lights":item["lights"],"enabled":True}, scene=True)
                 completed.append(step)
+            else:
+                runtime.artwork_lighting.release_scene(player)
             result={"ok":True,"scene_id":item["id"],"completed":completed}
         except Exception as err:
             result={"ok":False,"scene_id":item["id"],"completed":completed,"failed_step":step,"error":str(err)}
+            if getattr(err, "code", None):
+                result["code"]=err.code
+            if getattr(err, "lighting_player", None):
+                result["lighting_player"]=err.lighting_player
         try:
             await runtime.async_record_activity("scene_started" if result["ok"] else "scene_failed",item["name"],profile_id=profile,data=result)
         except Exception:

@@ -26,7 +26,7 @@ helpers = {"_dict_first", "_clean_string", "_safe_list", "_maybe_number", "_firs
 methods = {"_music_assistant_command_allowed", "_music_assistant_command_cacheable", "_music_assistant_command_cache_key", "async_music_assistant_command", "cached_stats", "stats", "_ha_entity_for_ma_player", "_normalize_ma_player", "_player_readiness", "async_players_snapshot", "async_play_media", "_try_music_queue_command_bridge", "normalize_queue_response", "_queue_payload_root", "_queue_payload_items", "_queue_payload_expected_count", "_resolve_ma_player_id", "is_music_assistant_player"}
 methods.update({"_media_type_command_roots", "_music_library_command_attempts", "_try_music_library_command_bridge", "_library_cache_entry", "_library_response", "async_get_library"})
 methods.add("async_transfer_queue")
-methods.update({"async_now_playing_snapshot", "async_get_queue"})
+methods.update({"async_now_playing_snapshot", "async_get_queue", "_read_players_snapshot", "_read_now_playing", "_share_snapshot_read"})
 methods.add("_compact_queue_snapshot")
 methods.update({"_async_execute_play_media", "_async_verify_playback_result"})
 methods.update({"normalize_media_item", "_mark_library_cache_stale", "_mark_media_command_cache_stale"})
@@ -47,6 +47,14 @@ exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
 exec((ROOT / "custom_components/homeii_flow/player_timing.py").read_text(encoding="utf-8"), namespace)
 exec((ROOT / "custom_components/homeii_flow/playback_requests.py").read_text(encoding="utf-8"), namespace)
 Runtime = namespace["HomeiiFlowRuntime"]
+
+def init_reads(runtime):
+    runtime._snapshot_reads = {}
+    runtime._snapshot_revisions = {"players": 1, "queue": 1}
+    runtime._media_cache_metrics = defaultdict(int)
+    runtime.hass = SimpleNamespace(async_create_task=asyncio.create_task)
+
+Runtime.__init__ = init_reads
 
 
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
@@ -194,6 +202,83 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(json.dumps(compact)),len(json.dumps(original))//10)
         self.assertIn("metadata", original["normalized"]["current_item"]["media_item"])
 
+    async def test_concurrent_reads_share_one_complete_queue_and_ignore_cancelled_listener(self):
+        runtime = Runtime()
+        runtime._resolve_ma_player_id = lambda entity: "speaker"
+        runtime.decorate_artwork_urls = lambda value: value
+        started, release = asyncio.Event(), asyncio.Event()
+        async def command(payload):
+            self.assertEqual(payload["command"], "player_queues/get_active_queue")
+            started.set()
+            await release.wait()
+            return {"data": {"queue_id":"speaker", "state":"playing", "items":4,
+                             "current_item":{"queue_item_id":"id"}, "elapsed_time":3, "current_index":0}}
+        runtime.async_music_assistant_command = AsyncMock(side_effect=command)
+        first = asyncio.create_task(runtime.async_now_playing_snapshot("media_player.a"))
+        await asyncio.wait_for(started.wait(), 1)
+        second = asyncio.create_task(runtime.async_now_playing_snapshot("media_player.a"))
+        await asyncio.sleep(0)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        runtime._snapshot_revisions["queue"] += 1
+        third = asyncio.create_task(runtime.async_now_playing_snapshot("media_player.a"))
+        release.set()
+        for result in await asyncio.gather(second, third):
+            self.assertEqual(result["queue_state"]["current_item"]["queue_item_id"], "id")
+        self.assertEqual(runtime.async_music_assistant_command.await_count, 2)
+        self.assertEqual(runtime._media_cache_metrics["coalesced"], 1)
+        self.assertFalse(runtime._snapshot_reads)
+
+    async def test_stop_during_lookup_does_not_start_play_or_startup_pause_window(self):
+        requests = namespace["PlaybackRequests"]()
+        started, release = asyncio.Event(), asyncio.Event()
+        play, stop = AsyncMock(), AsyncMock()
+
+        async def dispatch(check):
+            started.set()
+            await release.wait()
+            check()
+            await play()
+
+        first = asyncio.create_task(requests.run("room", dispatch, guarded=True))
+        await asyncio.wait_for(started.wait(), 1)
+        stopping = asyncio.create_task(requests.transport("room", "stop", stop, AsyncMock()))
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaisesRegex(RuntimeError, "newer"):
+            await first
+        await stopping
+        play.assert_not_awaited()
+        stop.assert_awaited_once()
+        self.assertNotIn("room", requests._started)
+
+    async def test_new_selection_during_queue_lookup_drops_first_before_dispatch(self):
+        r = self.runtime
+        r._player_readiness = lambda _: {"ready":True}
+        r._resolve_ma_player_id = lambda entity: "speaker"
+        r._bump_snapshot_revision = Mock()
+        started, release = asyncio.Event(), asyncio.Event()
+        sent = []
+        async def command(payload):
+            if payload["command"] == "player_queues/get_active_queue":
+                started.set()
+                await release.wait()
+                return {"data":{"queue_id":"speaker"}}
+            sent.extend(payload["args"]["media"])
+        r.async_music_assistant_command = command
+        def play(name):
+            return asyncio.create_task(r.async_play_media({"player":"speaker", "media_id":name}))
+        first = play("old")
+        await asyncio.wait_for(started.wait(), 1)
+        second = play("new")
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaisesRegex(RuntimeError, "newer"):
+            await first
+        self.assertTrue((await second)["ok"])
+        self.assertEqual(sent, ["new"])
+
     async def test_now_playing_does_not_wait_for_full_queue_or_unrelated_revision(self):
         runtime = Runtime()
         runtime._resolve_ma_player_id = lambda entity: "native"
@@ -249,11 +334,11 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         registry.entities = {}
         self.runtime = Runtime()
-        self.runtime.hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: None))
+        self.runtime.hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: None), async_create_task=asyncio.create_task)
         self.runtime._ma_players_by_entity = {}
         self.runtime._ma_players_by_id = {}
         self.runtime._ma_http_health = {}
-        self.runtime._snapshot_revisions = {"queue": 1}
+        self.runtime._snapshot_revisions = {"queue": 1, "players": 1}
         self.runtime.media_players_snapshot = lambda **_: []
         self.runtime.normalize_media_item = lambda item, **_: dict(item) if isinstance(item, dict) else None
         self.runtime.decorate_artwork_urls = lambda value: value
@@ -442,6 +527,92 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call["command"] for call in calls], ["player_queues/get_active_queue", "player_queues/play_media"])
         self.assertEqual(calls[-1]["args"]["media"], ["library://playlist/12"])
         self.assertEqual(calls[-1]["args"]["option"], "replace")
+
+    def spotify_playlist(self):
+        self.runtime._ma_capabilities = {"discovery":{"commands":True}, "commands":{
+            "music/playlists/playlist_tracks":{"parameters":["limit","offset"]}}}
+        uri = "library://playlist/318"
+        self.runtime._library_cache = {"playlists":{"result":{"items":[
+            {"uri":uri,"provider_mappings":[{"provider_domain":"spotify"}]}
+        ]}}}
+        return {"player":"native", "media_id":uri, "media_type":"playlist"}
+
+    async def test_delayed_spotify_read_never_dispatches_late_or_configures_scene(self):
+        payload = self.spotify_playlist()
+        playlist = asyncio.get_running_loop().create_future()
+        configure = AsyncMock()
+        async def read(probe):
+            self.assertEqual(probe["command"],"music/playlists/playlist_tracks")
+            return await playlist
+        self.runtime.async_music_assistant_command = AsyncMock(side_effect=read)
+        requests = self.runtime._playback_requests = namespace["PlaybackRequests"]()
+        requests.playlist_timeout = .01
+        for _ in range(2):
+            with self.assertRaises(namespace["PlaylistNotReady"]):
+                await self.runtime.async_play_media(payload, configure_player=configure)
+        self.assertFalse(playlist.cancelled())
+        playlist.set_result({"data":[{"name":"Song"}]})
+        await asyncio.sleep(.01)
+        self.runtime.async_music_assistant_command.assert_awaited_once()
+        configure.assert_not_awaited()
+        self.assertFalse(requests._playlist_reads)
+
+    async def test_available_spotify_playlist_retains_native_uri_and_all_pages(self):
+        payload = self.spotify_playlist()
+        self.runtime.async_music_assistant_command = AsyncMock(side_effect=[
+            {"data":[{"name":"Song"}]*100},{"data":{"queue_id":"native"}},{"data":None}])
+        await self.runtime.async_play_media(payload)
+        calls = [call.args[0] for call in self.runtime.async_music_assistant_command.call_args_list]
+        self.assertEqual(calls[0]["args"],{"item_id":"318","provider_instance_id_or_domain":"library","force_refresh":False,"offset":0,"limit":100})
+        self.assertEqual(calls[-1]["args"]["media"],[payload["media_id"]])
+        self.assertEqual(len(calls),3)
+
+    async def test_newer_choice_during_spotify_read_plays_immediately(self):
+        payload=self.spotify_playlist()
+        ready=asyncio.Event()
+        finish=asyncio.Event()
+        async def command(request):
+            if request["command"]=="music/playlists/playlist_tracks":
+                ready.set()
+                await finish.wait()
+                return {"data":[{"name":"Song"}]}
+            return {"data":{"queue_id":"native"}}
+        self.runtime.async_music_assistant_command=AsyncMock(side_effect=command)
+        old=asyncio.create_task(self.runtime.async_play_media(payload))
+        await asyncio.wait_for(ready.wait(),.3)
+        await asyncio.wait_for(self.runtime.async_play_media(dict(payload,media_id="library://track/2",media_type="track")),.3)
+        finish.set()
+        with self.assertRaises(namespace["PlaybackSuperseded"]):
+            await old
+        writes=[call.args[0]["args"]["media"] for call in self.runtime.async_music_assistant_command.call_args_list if call.args[0]["command"]=="player_queues/play_media"]
+        self.assertEqual(writes,[["library://track/2"]])
+
+    async def test_empty_playlist_or_transport_during_read_never_dispatches(self):
+        payload=self.spotify_playlist()
+        self.runtime.async_music_assistant_command=AsyncMock(return_value={"data":[]})
+        with self.assertRaises(namespace["PlaylistNotReady"]):
+            await self.runtime.async_play_media(payload)
+        for cmd in ("stop","next","pause"):
+            self.runtime._playback_requests=namespace["PlaybackRequests"]()
+            async def change(_):
+                await self.runtime._playback_requests.transport("native",cmd,AsyncMock(),AsyncMock())
+                return {"data":[{"name":"Song"}]}
+            self.runtime.async_music_assistant_command=AsyncMock(side_effect=change)
+            with self.assertRaises(namespace["PlaybackSuperseded"]):
+                await self.runtime.async_play_media(payload)
+            self.runtime.async_music_assistant_command.assert_awaited_once()
+
+    async def test_legacy_or_dynamic_playlist_bypasses_probe(self):
+        payload=self.spotify_playlist()
+        for flag in ("legacy","dynamic","radio","scheduled","other"):
+            self.runtime.async_music_assistant_command=AsyncMock(return_value={"data":{"queue_id":"native"}})
+            self.runtime._ma_capabilities["discovery"]["commands"]=flag!="legacy"
+            row=self.runtime._library_cache["playlists"]["result"]["items"][0]
+            row["is_dynamic"]=flag=="dynamic"
+            if flag=="other":
+                row["provider_mappings"][0]["provider_domain"]="local"
+            await self.runtime.async_play_media(dict(payload,radio_mode=flag=="radio",_scheduled_playback=flag=="scheduled"))
+            self.assertEqual(self.runtime.async_music_assistant_command.await_count,2)
 
     async def test_track_selection_reuses_full_ma_item_without_provider_lookup(self):
         track = {"uri": "spotify://track/123", "item_id": "123", "provider": "spotify", "media_type": "track", "name": "Selected song", "provider_mappings": [{"item_id": "123", "provider_instance": "spotify--1", "provider_domain": "spotify"}], "artists": []}

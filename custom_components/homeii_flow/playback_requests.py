@@ -40,6 +40,45 @@ def cached_playback_track(uri, caches, current_queue=None):
     return uri
 
 
+def spotify_playlist_probe(payload, library_cache):
+    """Only preflight known Spotify collections, never mixes or unrelated media."""
+    uri = str(payload.get("media_id") or payload.get("media_content_id") or payload.get("uri") or "").strip()
+    provider, _, item_id = uri.partition("://playlist/")
+    if not item_id or payload.get("radio_mode") or payload.get("_scheduled_playback"):
+        return None
+    if provider == "library":
+        for record in reversed(list(library_cache.values())):
+            if record.get("invalidated"):
+                continue
+            result = record.get("result")
+            if not isinstance(result, dict):
+                continue
+            items = result.get("items") or []
+            item = next((row for row in items if isinstance(row, dict) and row.get("uri") == uri), None)
+            if item is None:
+                continue
+            mappings = item.get("provider_mappings") or []
+            if item.get("is_dynamic") or not mappings or any(
+                not isinstance(mapping, dict) or mapping.get("provider_domain") != "spotify"
+                for mapping in mappings
+            ):
+                return None
+            break
+        else:
+            return None
+    elif provider.split("--", 1)[0] != "spotify":
+        return None
+    # Match the detail view's first page to share both cache and in-flight reads.
+    return {"command": "music/playlists/playlist_tracks", "args": {
+        "item_id": item_id, "provider_instance_id_or_domain": provider,
+        "limit": 100, "offset": 0, "force_refresh": False,
+    }}
+
+
+class PlaylistNotReady(RuntimeError):
+    code = "ma_playlist_delayed"
+
+
 class PlaybackSuperseded(RuntimeError):
     code = "playback_superseded"
 
@@ -50,26 +89,79 @@ class PlaybackRequests:
         self._locks = {}
         self._intents = {}
         self._started = {}
+        self._preparing = {}
+        self._playlist_reads = {}
+        self.playlist_timeout = 4.0
         self.startup_timeout = 8.0
         self.pause_confirmation_timeout = 3.0
         self.pause_correction_delay = .75
 
-    async def run(self, player, execute, verify=None):
+    async def prepare_playlist(self, probe, read):
+        """Keep slow provider reads off the transport lock. Late reads only warm the cache."""
+        key = (probe["args"]["provider_instance_id_or_domain"], probe["args"]["item_id"])
+        task = self._playlist_reads.get(key)
+        if task is None:
+            task = self._playlist_reads[key] = asyncio.create_task(read(probe))
+
+            def done(future):
+                if self._playlist_reads.get(key) is future:
+                    self._playlist_reads.pop(key, None)
+                if not future.cancelled():
+                    future.exception()
+
+            task.add_done_callback(done)
+        try:
+            async with asyncio.timeout(self.playlist_timeout):
+                response = await asyncio.shield(task)
+        except TimeoutError as err:
+            raise PlaylistNotReady("Spotify has not returned the playlist. Playback was not changed.") from err
+        except Exception as err:  # MA may wrap a timeout in a service exception.
+            if getattr(err, "code", None) == "ma_rate_limited" or "timed out" in str(err).lower():
+                raise PlaylistNotReady("Spotify has not returned the playlist. Playback was not changed.") from err
+            raise
+        data = response.get("data") if isinstance(response, dict) else response
+        if isinstance(data, dict):
+            data = data.get("items") or data.get("tracks")
+        if not data:
+            raise PlaylistNotReady("Spotify returned no tracks. Playback was not changed.")
+
+    def cancel_preparation(self, player):
+        ticket = self._preparing.get(player)
+        if ticket is not None and self._latest.get(player) is ticket:
+            self._latest.pop(player, None)
+
+    async def run(self, player, execute, verify=None, *, guarded=False, prepare=None):
         ticket = object()
         self._latest[player] = ticket
         self._intents[player] = ticket
         lock = self._locks.setdefault(player, asyncio.Lock())
         try:
+            if prepare is not None:
+                self._preparing[player] = ticket
+                try:
+                    await prepare()
+                finally:
+                    if self._preparing.get(player) is ticket:
+                        self._preparing.pop(player, None)
             async with lock:
                 if self._latest.get(player) is not ticket:
                     raise PlaybackSuperseded("A newer media selection replaced this request.")
                 # MA has no cancel-message API once a mutation is dispatched.
                 # Serialize it and drop superseded waiters before dispatch,
                 # rather than letting every intermediate selection reach MA.
+                dispatched = not guarded
+
+                def before_send():
+                    nonlocal dispatched
+                    if self._latest.get(player) is not ticket:
+                        raise PlaybackSuperseded("A newer media selection replaced this request.")
+                    dispatched = True
+
                 try:
-                    result = await execute()
+                    result = await execute(before_send) if guarded else await execute()
                 finally:
-                    self._started[player] = time.monotonic()
+                    if dispatched:
+                        self._started[player] = time.monotonic()
             # Only the native mutation needs serialization. A slow readback
             # must not hold Stop/Pause behind an already accepted Play.
             def check_current():
@@ -93,6 +185,7 @@ class PlaybackRequests:
         """
         ticket = object()
         self._intents[player] = ticket
+        self.cancel_preparation(player)
         if command == "stop":
             # Do not start a queued selection after the user has pressed Stop.
             self._latest.pop(player, None)

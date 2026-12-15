@@ -11,11 +11,14 @@ spec.loader.exec_module(m)
 
 class SceneTests(IsolatedAsyncioTestCase):
     def runtime(self):
+        async def play(payload, *, configure_player):
+            await configure_player()
+            return {"ok": True}
         return SimpleNamespace(_storage={}, async_save=AsyncMock(),
             _player_readiness=lambda p: {"ready": p != "offline"},
             async_apply_group=AsyncMock(), async_player_command=AsyncMock(),
-            async_play_media=AsyncMock(return_value={"ok": True}),
-            async_record_activity=AsyncMock(), artwork_lighting=SimpleNamespace(configure=AsyncMock()))
+            async_play_media=AsyncMock(side_effect=play),
+            async_record_activity=AsyncMock(), artwork_lighting=SimpleNamespace(configure=AsyncMock(),release_scene=lambda _:None))
 
     async def test_persistence_profile_and_failed_write_rollback(self):
         r = self.runtime()
@@ -27,6 +30,19 @@ class SceneTests(IsolatedAsyncioTestCase):
             await m.save_scene(r, {**item,"scene_id":item["id"],"name":"Changed"})
         self.assertEqual(m.list_scenes(r), [item])
 
+    async def test_lighting_conflict_reports_busy_room_and_preserves_playback(self):
+        r=self.runtime()
+        item=await m.save_scene(r,{"name":"Dusk","player":"media_player.kitchen","media_id":"library://playlist/1","lights":["light.desk"]})
+        err=ValueError("Occupied")
+        err.code="scene_light_busy"
+        err.lighting_player="media_player.lounge"
+        r.artwork_lighting.configure.side_effect=err
+        result=await m.run_scene(r,{"scene_id":item["id"]})
+        self.assertEqual(result["code"],"scene_light_busy")
+        self.assertEqual(result["lighting_player"],"media_player.lounge")
+        self.assertEqual(result["completed"],["playback"])
+        r.artwork_lighting.configure.assert_awaited_once_with({"player":"media_player.kitchen","lights":["light.desk"],"enabled":True},scene=True)
+
     async def test_preflight_prevents_partial_changes_for_unavailable_member(self):
         r = self.runtime()
         item = await m.save_scene(r,{"name":"Party","player":"media_player.kitchen","members":["offline"],"media_id":"library://playlist/1"})
@@ -37,15 +53,32 @@ class SceneTests(IsolatedAsyncioTestCase):
     async def test_volume_before_play_and_single_dispatch(self):
         r = self.runtime(); order=[]
         async def volume(p): order.append(("volume",p["volume_level"]))
-        async def play(p): order.append(("play",p["media_id"]));return {"ok":True}
+        async def play(p, *, configure_player):
+            await configure_player()
+            order.append(("play",p["media_id"]))
+            return {"ok":True}
         r.async_player_command.side_effect=volume;r.async_play_media.side_effect=play
         item=await m.save_scene(r,{"name":"Morning","player":"media_player.kitchen","volume":1,"media_id":"library://playlist/1"})
         result=await m.run_scene(r,{"scene_id":item["id"]})
         self.assertEqual(order,[("volume",.01),("play","library://playlist/1")])
         self.assertTrue(result["ok"])
 
+    async def test_provider_stall_changes_no_speaker_settings(self):
+        r=self.runtime()
+        item=await m.save_scene(r,{"name":"Morning","player":"media_player.kitchen","members":["media_player.hall"],"media_id":"library://playlist/1","volume":20})
+        err=RuntimeError("Slow provider")
+        err.code="ma_playlist_delayed"
+        r.async_play_media.side_effect=err
+        result=await m.run_scene(r,{"scene_id":item["id"]})
+        self.assertEqual((result["code"],result["completed"],result["failed_step"]),("ma_playlist_delayed",[],"playback"))
+        r.async_apply_group.assert_not_awaited()
+        r.async_player_command.assert_not_awaited()
+
     async def test_failure_reports_completed_steps_without_replaying(self):
-        r=self.runtime();r.async_play_media.side_effect=TimeoutError("MA timeout")
+        async def timeout(payload, *, configure_player):
+            await configure_player()
+            raise TimeoutError("MA timeout")
+        r=self.runtime();r.async_play_media.side_effect=timeout
         item=await m.save_scene(r,{"name":"Morning","player":"media_player.kitchen","volume":20,"media_id":"library://playlist/1"})
         result=await m.run_scene(r,{"scene_id":item["id"]})
         self.assertFalse(result["ok"]);self.assertEqual(result["failed_step"],"playback")
