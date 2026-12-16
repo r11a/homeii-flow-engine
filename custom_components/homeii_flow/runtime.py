@@ -1820,6 +1820,7 @@ class HomeiiFlowRuntime:
                     "activity": _safe_list(stored.get("activity")),
                     "playback_stats": stored.get("playback_stats") if isinstance(stored.get("playback_stats"), dict) else {},
                     "interface_preferences": stored.get("interface_preferences") if isinstance(stored.get("interface_preferences"), dict) else {},
+                    "media_shortcuts": stored.get("media_shortcuts") if isinstance(stored.get("media_shortcuts"), dict) else {},
                     "wheel_preferences": stored.get("wheel_preferences") if isinstance(stored.get("wheel_preferences"), dict) else {},
                     "saved_playlists": stored.get("saved_playlists") if isinstance(stored.get("saved_playlists"), dict) else {},
                     "listening_scenes": stored.get("listening_scenes") if isinstance(stored.get("listening_scenes"), dict) else {},

@@ -16,7 +16,7 @@ from .instance_registry import resolve_runtime
 from .radio_directory import search_stations
 from .listening_scenes import list_scenes, save_scene, run_scene, delete_scene
 from .saved_playlists import list_playlists, save_playlist, play_playlist, delete_playlist
-from .interface_preferences import read_preferences, save_preferences, read_wheel_preferences, save_wheel_preferences
+from .interface_preferences import read_preferences, save_preferences, read_wheel_preferences, save_wheel_preferences, read_shortcuts, save_shortcuts
 
 
 def _runtime(hass: HomeAssistant, msg: dict[str, Any]) -> HomeiiFlowRuntime:
@@ -46,6 +46,8 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     """Register HOMEii Flow Engine websocket commands."""
     websocket_api.async_register_command(hass, websocket_listening_scenes)
     websocket_api.async_register_command(hass, websocket_saved_playlists)
+    websocket_api.async_register_command(hass, websocket_get_shortcuts)
+    websocket_api.async_register_command(hass, websocket_set_shortcuts)
     websocket_api.async_register_command(hass, websocket_get_wheel_preferences)
     websocket_api.async_register_command(hass, websocket_set_wheel_preferences)
     websocket_api.async_register_command(hass, websocket_get_interface_preferences)
@@ -1023,6 +1025,28 @@ async def websocket_set_interface_preferences(hass, connection, msg):
         connection.send_result(msg["id"], await save_preferences(_runtime(hass, msg), _command_payload(msg)))
     except Exception as err:
         connection.send_error(msg["id"], getattr(err, "code", "interface_set_failed"), str(err))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "homeii_flow/shortcuts/get", **BASE_SCHEMA,
+    vol.Required("scope"): vol.In(["user", "global"])})
+@callback
+def websocket_get_shortcuts(hass, connection, msg):
+    try:
+        connection.send_result(msg["id"], read_shortcuts(_runtime(hass, msg), msg, connection.user.id))
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_shortcuts", str(err))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "homeii_flow/shortcuts/set", **BASE_SCHEMA,
+    vol.Required("scope"): vol.In(["user", "global"]), vol.Required("kind"): vol.In(["radio", "picks"]),
+    vol.Required("revision"): int, vol.Required("items"): [dict]})
+@websocket_api.async_response
+async def websocket_set_shortcuts(hass, connection, msg):
+    try:
+        result = await save_shortcuts(_runtime(hass, msg), msg, connection.user.id, connection.user.is_admin)
+        connection.send_result(msg["id"], result)
+    except Exception as err:
+        connection.send_error(msg["id"], "shortcut_save_failed", str(err))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/wheels/get", **BASE_SCHEMA})

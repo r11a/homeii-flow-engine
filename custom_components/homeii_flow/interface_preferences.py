@@ -1,5 +1,6 @@
 """Profile-scoped display preferences shared by card and HA actions."""
 from __future__ import annotations
+import asyncio
 import copy
 import re
 from .const import DEFAULT_PROFILE_ID
@@ -76,3 +77,65 @@ async def save_wheel_preferences(runtime, payload, user_id, is_admin=False):
         store[profile] = previous
         raise
     return read_wheel_preferences(runtime, profile, user_id)
+
+
+def _shortcut_bucket(runtime, payload, user_id, create=False):
+    profile = str(payload.get("profile_id") or DEFAULT_PROFILE_ID)
+    card = str(payload.get("card_id") or "").strip()
+    scope = payload.get("scope", "user")
+    if not user_id or scope not in ("user", "global") or len(card) > 128:
+        raise ValueError("Invalid shortcut scope or card")
+    key = "global" if scope == "global" else "user:" + user_id
+    if not create:
+        return runtime._storage.get("media_shortcuts", {}).get(profile, {}).get(card, {}), key
+    return runtime._storage.setdefault("media_shortcuts", {}).setdefault(profile, {}).setdefault(card, {}), key
+
+
+def read_shortcuts(runtime, payload, user_id):
+    bucket, key = _shortcut_bucket(runtime, payload, user_id)
+    return copy.deepcopy(bucket.get(key, {"radio": [], "picks": [], "revision": 0}))
+
+
+async def save_shortcuts(runtime, payload, user_id, is_admin=False):
+    if payload.get("scope") == "global" and not is_admin:
+        raise ValueError("Shared shortcuts require an administrator")
+    kind, items = payload["kind"], payload["items"]
+    if kind not in ("radio", "picks") or not isinstance(items, list) or len(items) > 5:
+        raise ValueError("Invalid shortcut list")
+    clean, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid shortcut")
+        uri, name = item.get("uri"), item.get("name")
+        if (not isinstance(uri, str) or len(uri) > 2048 or uri in seen
+                or not re.match(r"^[\w.-]+://.+", uri) or uri.partition(":")[0].lower() in ("data","file","javascript","vbscript") or re.search(r"[\x00-\x1f]|[?&](?:authSig|token|access_token|api_key|signature)=|://[^/]*@", uri, re.I)
+                or not isinstance(name, str) or not name.strip() or len(name) > 256):
+            raise ValueError("Invalid or duplicate shortcut")
+        seen.add(uri)
+        entry = {"name": name.strip(), "uri": uri}
+        if kind == "picks":
+            if item.get("media_type") not in ("album", "track", "artist", "playlist", "radio"):
+                raise ValueError("Unsupported media type")
+            entry["media_type"] = item["media_type"]
+            image = item.get("image")
+            if isinstance(image, str) and re.fullmatch(r"https://[^@/?#\s]+/[^?#\s]{1,1800}", image):
+                entry["image"] = image
+        clean.append(entry)
+    if not hasattr(runtime, "_shortcut_lock"):
+        runtime._shortcut_lock = asyncio.Lock()
+    async with runtime._shortcut_lock:
+        bucket, key = _shortcut_bucket(runtime, payload, user_id, create=True)
+        current = read_shortcuts(runtime, payload, user_id)
+        if payload["revision"] != current["revision"]:
+            raise ValueError("Shortcuts changed on another device. Refresh and retry.")
+        previous = bucket.get(key)
+        bucket[key] = {**current, kind: clean, "revision": current["revision"] + 1}
+        try:
+            await runtime.async_save()
+        except BaseException:
+            if previous is None:
+                bucket.pop(key, None)
+            else:
+                bucket[key] = previous
+            raise
+        return read_shortcuts(runtime, payload, user_id)

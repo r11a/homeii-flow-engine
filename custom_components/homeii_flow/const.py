@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "homeii_flow"
 NAME = "HOMEii Flow Engine"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 MUSIC_ASSISTANT_SCHEMA_MIN = 63
 MUSIC_ASSISTANT_SCHEMA_VALIDATED = 63
@@ -39,6 +39,7 @@ CAPABILITIES = {
     "artwork_lighting": True,
     "interface_preferences": True,
     "wheel_preferences": True,
+    "media_shortcuts": True,
     "saved_playlists": True,
     "listening_scenes": True,
     "saved_speaker_groups": True,

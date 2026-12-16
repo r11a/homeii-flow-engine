@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock
 
 source=Path(__file__).resolve().parents[1]/"custom_components/homeii_flow/interface_preferences.py"
 tree=ast.parse(source.read_text(encoding="utf-8"))
-ns={"copy":copy,"re":re,"DEFAULT_PROFILE_ID":"default"}
+import asyncio
+ns={"asyncio":asyncio,"copy":copy,"re":re,"DEFAULT_PROFILE_ID":"default"}
 exec(compile(ast.Module(body=[node for node in tree.body if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef))],type_ignores=[]),str(source),"exec"),ns)
 
 class InterfacePreferencesTests(IsolatedAsyncioTestCase):
@@ -43,3 +44,28 @@ class InterfacePreferencesTests(IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await ns["save_wheel_preferences"](runtime,{**data,"context":"queue"},"alice")
         self.assertEqual(runtime._storage,before)
+
+class ShortcutTests(IsolatedAsyncioTestCase):
+    async def test_scopes_revision_validation_and_rollback(self):
+        rt = SimpleNamespace(_storage={}, async_save=AsyncMock())
+        save, read = ns["save_shortcuts"], ns["read_shortcuts"]
+        station = {"name":"Radio","uri":"library://radio/3"}
+        p = dict(scope="user", card_id="A", kind="radio", revision=0, items=[station])
+        await save(rt,p,"a")
+        for key in ("card_id","profile_id"):
+            self.assertFalse(read(rt,{**p,key:"B"},"a")["radio"])
+        self.assertFalse(read(rt,p,"b")["radio"])
+        with self.assertRaises(ValueError):
+            await save(rt,p,"a")
+        shared = dict(p,scope="global",kind="picks",items=[dict(station,media_type="radio")])
+        with self.assertRaises(ValueError):
+            await save(rt,shared,"b")
+        await save(rt,shared,"a",True)
+        self.assertEqual(read(rt,shared,"b")["picks"],shared["items"])
+        for items in ([station]*6,[station,station],[dict(station,uri="https://x/?token=secret")]):
+            with self.assertRaises(ValueError):
+                await save(rt,dict(p,items=items),"b")
+        rt.async_save.side_effect = OSError()
+        with self.assertRaises(OSError):
+            await save(rt,dict(p,revision=1,items=[]),"a")
+        self.assertEqual(read(rt,p,"a")["radio"],[station])
