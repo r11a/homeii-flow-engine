@@ -15,12 +15,17 @@ from aiohttp import ClientError, ClientTimeout, web
 from homeassistant.components.http import HomeAssistantView, StaticPathConfig
 from homeassistant.components.http.const import KEY_HASS_USER
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.service import async_register_admin_service
 
+from .artwork_security import (
+    ARTWORK_SECURITY_HEADERS, artwork_content_type, public_session, public_url, raster_type, same_origin,
+)
 from .sendspin_bridge import HomeiiFlowSendspinView
 
 from .const import (
@@ -44,6 +49,7 @@ from .interface_preferences import save_preferences
 
 _LOGGER = logging.getLogger(__name__)
 FRONTEND_DIR = Path(__file__).parent / "frontend"
+MAX_ARTWORK_BYTES = 10 * 1024 * 1024
 
 SERVICE_SET_VOLUME_RULE = "set_volume_rule"
 SERVICE_DELETE_VOLUME_RULE = "delete_volume_rule"
@@ -318,6 +324,37 @@ class HomeiiFlowArtworkProxyView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize the artwork proxy."""
         self.hass = hass
+        self._public_session = None
+
+    def _public_client(self):
+        if self._public_session is None or self._public_session.closed:
+            session = self._public_session = public_session()
+
+            async def close_session(_event):
+                await session.close()
+
+            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, close_session)
+        return self._public_session
+
+    def _local_origin(self) -> str:
+        try:
+            return get_url(self.hass, allow_external=False, allow_cloud=False).rstrip("/")
+        except NoURLAvailableError:
+            return ""
+
+    def _targets(self, runtime, source: str, local_base: str, ma_base_urls: list[str]):
+        # Never rewrite remote artwork onto trusted hosts, including after a restart.
+        external = runtime.artwork_source_is_external(source)
+        if source.startswith("//"):
+            source = "https:" + source
+            external = True
+        if external or ("://" in source and not same_origin(source, [*ma_base_urls, local_base])):
+            return [(source, True)]
+        try:
+            urls = self._absolute_artwork_urls(local_base, source, ma_base_urls)
+        except (ValueError, UnicodeError):
+            return []
+        return [(url, False) for url in urls if same_origin(url, [*ma_base_urls, local_base])]
 
     async def get(self, request: web.Request, entity_id: str) -> web.Response:
         """Return current artwork for a media player entity."""
@@ -361,40 +398,86 @@ class HomeiiFlowArtworkProxyView(HomeAssistantView):
         timeout = ClientTimeout(total=8)
         ma_base_urls = runtime.music_assistant_base_urls()
         ma_tokens = runtime.music_assistant_tokens()
+        local_base = self._local_origin()
         for source in unique_candidates:
-            for url in self._absolute_artwork_urls(request, source, ma_base_urls):
-                try:
-                    headers = {"Accept": "image/*,*/*;q=0.8"}
-                    if ma_tokens and any(
-                        url.startswith(f"{base.rstrip('/')}/") for base in ma_base_urls
-                    ):
-                        headers["Authorization"] = f"Bearer {ma_tokens[0]}"
-                    async with session.get(url, timeout=timeout, headers=headers) as response:
-                        if response.status >= 400:
-                            continue
-                        body = await response.read()
-                        if not body:
-                            continue
-                        content_type = response.headers.get("Content-Type") or "image/jpeg"
-                        return web.Response(
-                            body=body,
-                            content_type=content_type.split(";", 1)[0],
-                            headers={
-                                "Cache-Control": "no-store, max-age=0",
-                                "X-HOMEii-Flow-Artwork-Source": "proxy",
-                            },
-                        )
-                except (ClientError, TimeoutError, ValueError):
+            for url, external in self._targets(runtime, source, local_base, ma_base_urls):
+                fetched = await self._fetch_artwork(session, url, timeout, ma_base_urls, ma_tokens, external=external)
+                if fetched is None:
                     continue
+                body, content_type = fetched
+                return web.Response(
+                    body=body,
+                    content_type=content_type,
+                    headers={
+                        **ARTWORK_SECURITY_HEADERS,
+                        "Cache-Control": "no-store, max-age=0",
+                        "X-HOMEii-Flow-Artwork-Source": "proxy",
+                    },
+                )
         raise web.HTTPNotFound(text="artwork could not be loaded")
 
+    async def _fetch_artwork(
+        self,
+        session: Any,
+        url: str,
+        timeout: ClientTimeout,
+        ma_base_urls: list[str],
+        ma_tokens: list[str],
+        *,
+        external: bool = False,
+    ) -> tuple[bytes, str] | None:
+        """Fetch one artwork URL; return (body, image media type) or None.
+
+        Only image responses are accepted, so nothing else is ever served from the
+        Home Assistant origin. ``external`` sources are third-party URLs: they are
+        fetched only from public addresses, without the MA token and without
+        following redirects.
+        """
+        headers = {"Accept": "image/*,*/*;q=0.8"}
+        if external:
+            target = public_url(url)
+            if target is None:
+                return None
+            session = self._public_client()
+            url = target
+        elif ma_tokens and same_origin(url, ma_base_urls) and any(url.startswith(f"{base.rstrip('/')}/") for base in ma_base_urls):
+            headers["Authorization"] = f"Bearer {ma_tokens[0]}"
+        try:
+            async with session.get(
+                url, timeout=timeout, headers=headers, allow_redirects=False
+            ) as response:
+                if response.status != 200:
+                    return None
+                content_type = artwork_content_type(response.headers.get("Content-Type"))
+                if content_type is None:
+                    return None
+                if (response.content_length or 0) > MAX_ARTWORK_BYTES:
+                    return None
+                chunks: list[bytes] = []
+                size = 0
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    size += len(chunk)
+                    if size > MAX_ARTWORK_BYTES:
+                        return None
+                    chunks.append(chunk)
+                body = b"".join(chunks)
+                detected = raster_type(body)
+                return (body, detected) if detected else None
+        except (ClientError, TimeoutError, ValueError):
+            return None
+
     @staticmethod
-    def _absolute_artwork_urls(request: web.Request, source: str, ma_base_urls: list[str]) -> list[str]:
-        """Return absolute artwork URLs that Home Assistant can fetch."""
+    def _absolute_artwork_urls(local_base: str, source: str, ma_base_urls: list[str]) -> list[str]:
+        """Return absolute artwork URLs that Home Assistant can fetch.
+
+        ``local_base`` is the Home Assistant origin used for HA-relative sources;
+        an empty value skips them.
+        """
         if source.startswith("data:") or source.startswith("blob:"):
             return []
         if source.startswith("//"):
-            return [f"{request.scheme}:{source}"]
+            scheme = local_base.split(":", 1)[0] if local_base else "https"
+            return [f"{scheme}:{source}"]
         if source.startswith("http://") or source.startswith("https://"):
             candidates = []
             parsed = urlparse(source)
@@ -427,11 +510,13 @@ class HomeiiFlowArtworkProxyView(HomeAssistantView):
             for base_url in ma_base_urls:
                 candidates.append(f"{base_url.rstrip('/')}{path}")
         if source.startswith("/"):
-            candidates.append(f"{request.scheme}://{request.host}{source}")
+            if local_base:
+                candidates.append(f"{local_base}{source}")
         else:
             for base_url in ma_base_urls:
                 candidates.append(f"{base_url.rstrip('/')}/imageproxy?path={quote(source)}&size=512")
-            candidates.append(f"{request.scheme}://{request.host}/{quote(source.lstrip('/'))}")
+            if local_base:
+                candidates.append(f"{local_base}/{quote(source.lstrip('/'))}")
         return [candidate for index, candidate in enumerate(candidates) if candidate and candidate not in candidates[:index]]
 
 
@@ -450,8 +535,12 @@ class HomeiiFlowItemArtworkProxyView(HomeiiFlowArtworkProxyView):
         source_label: str,
     ) -> web.Response:
         """Return cache-friendly artwork with conditional request support."""
+        detected = raster_type(body)
+        if not detected or not artwork_content_type(content_type) or len(body) > MAX_ARTWORK_BYTES:
+            raise web.HTTPNotFound(text="unsupported artwork")
         etag = f'"{hashlib.sha256(body).hexdigest()}"'
         headers = {
+            **ARTWORK_SECURITY_HEADERS,
             "Cache-Control": "private, max-age=1800, stale-while-revalidate=86400",
             "ETag": etag,
             "X-HOMEii-Flow-Artwork-Source": source_label,
@@ -460,7 +549,7 @@ class HomeiiFlowItemArtworkProxyView(HomeiiFlowArtworkProxyView):
             return web.Response(status=304, headers=headers)
         return web.Response(
             body=body,
-            content_type=str(content_type or "image/jpeg").split(";", 1)[0],
+            content_type=detected,
             headers=headers,
         )
 
@@ -479,24 +568,15 @@ class HomeiiFlowItemArtworkProxyView(HomeiiFlowArtworkProxyView):
         ma_tokens = runtime.music_assistant_tokens()
         session = async_get_clientsession(self.hass)
         timeout = ClientTimeout(total=8)
-        for url in self._absolute_artwork_urls(request, source, ma_base_urls):
-            try:
-                headers = {"Accept": "image/*,*/*;q=0.8"}
-                if ma_tokens and any(
-                    url.startswith(f"{base.rstrip('/')}/") for base in ma_base_urls
-                ):
-                    headers["Authorization"] = f"Bearer {ma_tokens[0]}"
-                async with session.get(url, timeout=timeout, headers=headers) as response:
-                    if response.status >= 400:
-                        continue
-                    body = await response.read()
-                    if not body:
-                        continue
-                    content_type = response.headers.get("Content-Type") or "image/jpeg"
-                    runtime.cache_artwork_content(source, body, content_type)
-                    return self._artwork_response(request, body, content_type, "item-proxy")
-            except (ClientError, TimeoutError, ValueError):
+        for url, external in self._targets(runtime, source, self._local_origin(), ma_base_urls):
+            fetched = await self._fetch_artwork(
+                session, url, timeout, ma_base_urls, ma_tokens, external=external
+            )
+            if fetched is None:
                 continue
+            body, content_type = fetched
+            runtime.cache_artwork_content(source, body, content_type)
+            return self._artwork_response(request, body, content_type, "item-proxy")
         raise web.HTTPNotFound(text="artwork could not be loaded")
 
 

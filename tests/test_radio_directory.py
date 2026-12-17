@@ -11,14 +11,14 @@ ns={};exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),ns
 
 class RadioArtworkTests(TestCase):
     def test_public_station_logo_uses_local_proxy(self):
-        runtime=SimpleNamespace(register_artwork_source=lambda source:'/api/homeii_flow/artwork/item/token')
+        runtime=SimpleNamespace(register_artwork_source=lambda source,**_:'/api/homeii_flow/artwork/item/token')
         stations=ns['station_items'](runtime,[{'name':'Radio','url_resolved':'https://radio.test/stream','favicon':'http://radio.test/logo.png','stationuuid':'id'}])
         self.assertEqual(stations[0]['homeii_artwork_url'],'/api/homeii_flow/artwork/item/token')
         self.assertEqual(stations[0]['image'],stations[0]['homeii_artwork_url'])
         self.assertEqual(stations[0]['radio_browser_id'],'id')
 
     def test_absent_logo_is_not_fabricated_and_invalid_stream_is_dropped(self):
-        runtime=SimpleNamespace(register_artwork_source=lambda source:source)
+        runtime=SimpleNamespace(register_artwork_source=lambda source,**_:source)
         stations=ns['station_items'](runtime,[{'name':'Radio','url':'https://radio.test/stream','favicon':''},{'url':'javascript:bad'}])
         self.assertEqual(len(stations),1)
         self.assertEqual(stations[0]['image'],'')

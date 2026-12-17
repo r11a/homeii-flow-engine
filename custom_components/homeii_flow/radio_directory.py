@@ -16,7 +16,7 @@ def station_items(runtime, stations):
         if not isinstance(uri, str) or not uri.startswith(('https://', 'http://')):
             continue
         favicon = station.get('favicon') or ''
-        artwork = runtime.register_artwork_source(favicon) if isinstance(favicon,str) and favicon.startswith(('http://','https://')) else ''
+        artwork = runtime.register_artwork_source(favicon, external=True) if isinstance(favicon,str) and favicon.startswith(('http://','https://')) else ''
         result.append({'uri':uri,'media_type':'radio','name':station.get('name') or station.get('stationuuid') or 'Radio Browser',
                        'homeii_artwork_url':artwork,'image':artwork,'image_url':artwork,
                        'metadata':{'description':' · '.join(str(station.get(key) or '') for key in ('country','tags')).strip(' ·')},

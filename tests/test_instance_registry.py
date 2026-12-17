@@ -31,11 +31,14 @@ class InstanceTests(unittest.TestCase):
   import ast, hashlib, time
   source=p.parent/'runtime.py'
   cls=next(n for n in ast.parse(source.read_text(encoding='utf-8')).body if isinstance(n,ast.ClassDef) and n.name=='HomeiiFlowRuntime')
-  methods=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in ('register_artwork_source','resolve_artwork_source')]
-  ns={'hashlib':hashlib,'time':time,'Any':object}
+  methods=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in ('register_artwork_source','resolve_artwork_source','_artwork_token_key')]
+  import secrets
+  ns={'hashlib':hashlib,'secrets':secrets,'time':time,'Any':object}
   exec(compile(ast.fix_missing_locations(ast.Module(body=methods,type_ignores=[])),str(source),'exec'),ns)
-  a=SimpleNamespace(_storage_namespace='',_artwork_source_tokens={},_artwork_sources={})
-  b=SimpleNamespace(_storage_namespace='_child',_artwork_source_tokens={},_artwork_sources={})
+  bind=lambda obj:setattr(obj,'_artwork_token_key',lambda:ns['_artwork_token_key'](obj)) or obj
+  a=SimpleNamespace(_storage_namespace='',_artwork_source_tokens={},_artwork_sources={},_external_artwork_sources=set(),_storage={})
+  b=SimpleNamespace(_storage_namespace='_child',_artwork_source_tokens={},_artwork_sources={},_external_artwork_sources=set(),_storage={})
+  bind(a);bind(b)
   first=ns['register_artwork_source'](a,'http://ma/image/1')
   second=ns['register_artwork_source'](b,'http://ma/image/1')
   self.assertNotEqual(first,second)
