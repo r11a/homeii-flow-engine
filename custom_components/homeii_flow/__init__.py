@@ -13,6 +13,7 @@ import voluptuous as vol
 from aiohttp import ClientError, ClientTimeout, web
 
 from homeassistant.components.http import HomeAssistantView, StaticPathConfig
+from homeassistant.components.http.const import KEY_HASS_USER
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -34,7 +35,7 @@ from .const import (
     DOMAIN,
     PLATFORMS,
 )
-from .instance_registry import resolve_runtime
+from .instance_registry import FamilyAccessDenied, resolve_runtime, resolve_session, resolve_service_session
 from .listening_scenes import run_scene
 from .queue_settings import FIELD_TYPES
 from .runtime import HomeiiFlowRuntime
@@ -191,6 +192,7 @@ SERVICE_PLAY_MEDIA_SCHEMA = vol.Schema(
         vol.Optional("media_type", default="music"): str,
         vol.Optional("enqueue", default="play"): str,
         vol.Optional("radio_mode", default=False): bool,
+        vol.Optional("append_uris"): vol.All([str], vol.Length(max=2000)),
         vol.Optional("start_item"): vol.Any(str, dict),
         vol.Optional("sort_by"): str,
     }
@@ -219,7 +221,7 @@ SERVICE_TRANSFER_QUEUE_SCHEMA = vol.Schema(
         vol.Optional(CONF_PROFILE_ID, default=DEFAULT_PROFILE_ID): str,
         vol.Required("source_player"): str,
         vol.Required("target_player"): str,
-        vol.Optional("auto_play", default=True): bool,
+        vol.Optional("auto_play"): bool,
         vol.Optional("copy", default=False): bool,
     }
 )
@@ -319,7 +321,10 @@ class HomeiiFlowArtworkProxyView(HomeAssistantView):
 
     async def get(self, request: web.Request, entity_id: str) -> web.Response:
         """Return current artwork for a media player entity."""
-        runtime = resolve_runtime(self.hass.data[DOMAIN], request.query.get(CONF_INSTANCE_ID))
+        try:
+            runtime = resolve_session(self.hass, request.get(KEY_HASS_USER), dict(request.query))
+        except FamilyAccessDenied as error:
+            raise web.HTTPForbidden(text=str(error)) from error
         player = next(
             (
                 item
@@ -514,7 +519,10 @@ class HomeiiFlowCommandView(HomeAssistantView):
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
-        runtime = async_get_runtime(self.hass, instance_id=payload.get(CONF_INSTANCE_ID, ""))
+        try:
+            runtime = resolve_session(self.hass, request.get(KEY_HASS_USER), payload)
+        except FamilyAccessDenied as error:
+            raise web.HTTPForbidden(text=str(error)) from error
         clean_command = str(command or "").strip().strip("/")
         instance_id = str(payload.get(CONF_INSTANCE_ID) or "").strip() or None
         profile_id = str(payload.get(CONF_PROFILE_ID) or "").strip() or None
@@ -558,11 +566,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         primary._storage["legacy_owner_entry_id"] = primary_id
         await primary.async_save()
     runtime = runtimes.get(entry.entry_id)
-    if runtime is None:
-        runtime = primary if entry.entry_id == primary_id else HomeiiFlowRuntime(hass, storage_namespace="_" + entry.entry_id)
+    scope = entry.options.get("family_scope")
+    if runtime is None or getattr(runtime, "family_scope", None) != scope:
+        # A newly assigned or re-keyed account must never inherit another
+        # account's in-flight work, saved library, schedules or preferences.
+        if scope:
+            runtime = HomeiiFlowRuntime(hass, storage_namespace=f"_family_{scope}")
+            runtime.family_scope = scope
+            runtime._music_assistant_client.family_session = True
+        else:
+            runtime = primary if entry.entry_id == primary_id else HomeiiFlowRuntime(hass, storage_namespace="_" + entry.entry_id)
         if runtime is not primary:
             await runtime.async_load()
         runtimes[entry.entry_id] = runtime
+    runtime.family_player = entry.options.get("family_player", "")
     runtime.async_start_orchestration()
     runtime.artwork_lighting.start()
     instance_id = str(entry.data.get(CONF_INSTANCE_ID) or DEFAULT_INSTANCE_ID)
@@ -639,7 +656,6 @@ async def async_prepare_runtime(hass: HomeAssistant) -> HomeiiFlowRuntime:
     if not data.get("runtime_loaded"):
         await runtime.async_load()
         data["runtime_loaded"] = True
-    runtime.async_start_orchestration()
     if not data.get("websocket_registered"):
         async_register_websocket_commands(hass)
         data["websocket_registered"] = True
@@ -663,8 +679,17 @@ async def async_prepare_runtime(hass: HomeAssistant) -> HomeiiFlowRuntime:
 
 def _async_register_services(hass: HomeAssistant) -> None:
     """Register optional automation-facing services."""
+    async def target(call: ServiceCall):
+        payload = dict(call.data)
+        try:
+            runtime = await resolve_service_session(hass, call.context, payload)
+        except FamilyAccessDenied as error:
+            raise ServiceValidationError(str(error)) from error
+        return runtime, payload
+
     async def handle_run_scene(call: ServiceCall) -> None:
-        result = await run_scene(async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, "")), dict(call.data))
+        runtime, payload = await target(call)
+        result = await run_scene(runtime, payload)
         if not result.get("ok"):
             raise ServiceValidationError(f"Scene failed at {result.get('failed_step')}; completed: {', '.join(result.get('completed', []))}")
 
@@ -673,7 +698,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             vol.Optional(CONF_PROFILE_ID, default=DEFAULT_PROFILE_ID): str}))
 
     async def set_interface_preferences(call: ServiceCall) -> None:
-        await save_preferences(async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, "")), dict(call.data))
+        runtime, payload = await target(call)
+        await save_preferences(runtime, payload)
 
     if not hass.services.has_service(DOMAIN, "set_interface_preferences"):
         hass.services.async_register(DOMAIN, "set_interface_preferences", set_interface_preferences,
@@ -682,72 +708,73 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
 
     async def set_volume_rule(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_set_volume_rule(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_set_volume_rule(payload)
 
     async def clear_volume_rules(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_clear_volume_rules(str(call.data.get(CONF_PROFILE_ID) or DEFAULT_PROFILE_ID))
+        runtime, payload = await target(call)
+        await runtime.async_clear_volume_rules(str(payload.get(CONF_PROFILE_ID) or DEFAULT_PROFILE_ID))
 
     async def delete_volume_rule(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_delete_volume_rule(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_delete_volume_rule(payload)
 
     async def set_schedule(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_set_schedule(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_set_schedule(payload)
 
     async def delete_schedule(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_delete_schedule(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_delete_schedule(payload)
 
     async def run_schedule(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_run_schedule_now(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_run_schedule_now(payload)
 
     async def set_timer(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_set_timer(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_set_timer(payload)
 
     async def delete_timer(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_delete_timer(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_delete_timer(payload)
 
     async def announce(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_send_announcement(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_send_announcement(payload)
 
     async def play_media(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_play_media(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_play_media(payload)
 
     async def set_queue_settings(call: ServiceCall) -> None:
-        await async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, "")).async_queue_settings({"values": {key: value for key, value in call.data.items() if key in FIELD_TYPES}})
+        runtime, payload = await target(call)
+        await runtime.async_queue_settings({"values": {key: value for key, value in payload.items() if key in FIELD_TYPES}})
 
     async def player_command(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
+        runtime, payload = await target(call)
         try:
-            await runtime.async_player_command(dict(call.data))
+            await runtime.async_player_command(payload)
         except ValueError as error:
             raise ServiceValidationError(str(error)) from error
         except RuntimeError as error:
             raise HomeAssistantError(str(error)) from error
 
     async def transfer_queue(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_transfer_queue(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_transfer_queue(payload)
 
     async def run_orchestration(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
+        runtime, _ = await target(call)
         await runtime.async_tick_orchestration()
 
     async def set_screensaver(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_set_screensaver_config(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_set_screensaver_config(payload)
 
     async def show_screensaver(call: ServiceCall) -> None:
-        runtime = async_get_runtime(hass, instance_id=call.data.get(CONF_INSTANCE_ID, ""))
-        await runtime.async_request_screensaver_show(dict(call.data))
+        runtime, payload = await target(call)
+        await runtime.async_request_screensaver_show(payload)
 
     if not hass.services.has_service(DOMAIN, SERVICE_SET_VOLUME_RULE):
         hass.services.async_register(

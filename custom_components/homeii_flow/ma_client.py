@@ -49,6 +49,8 @@ class MusicAssistantEventClient:
         self._base_url = ""
         self._active_url_index = 0
         self._token = ""
+        self.family_session = False
+        self.family_role = None
         self._task: asyncio.Task[None] | None = None
         self._ws: ClientWebSocketResponse | None = None
         self._generation = 0
@@ -85,6 +87,7 @@ class MusicAssistantEventClient:
         self._base_url = clean_url
         self._active_url_index = 0
         self._token = clean_token
+        self.family_role = None
         self._generation += 1
         previous_task = self._task
         if previous_task:
@@ -136,6 +139,7 @@ class MusicAssistantEventClient:
         await self._close_ws()
         self._connected = False
         self._authenticated = False
+        self.family_role = None
         self._ready_event.clear()
         self._fail_pending_commands("Music Assistant connection stopped")
         self._publish_status()
@@ -321,6 +325,7 @@ class MusicAssistantEventClient:
                 await self._close_ws()
                 self._connected = False
                 self._authenticated = False
+                self.family_role = None
                 self._publish_status()
             if generation != self._generation:
                 break
@@ -390,6 +395,22 @@ class MusicAssistantEventClient:
                 raise RuntimeError(
                     str(message.get("details") or message.get("error") or message.get("error_code"))
                 )
+            if self.family_session:
+                # Verify the actual token on this socket before making it available.
+                # Keep no account details, credentials or provider data in context.
+                role_id = f"{message_id}_role"
+                await self._ws.send_json({"command": "auth/me", "args": {}, "message_id": role_id})
+                while generation == self._generation:
+                    reply = await self._receive_json()
+                    if reply.get("message_id") != role_id:
+                        continue
+                    account = reply.get("result")
+                    self.family_role = account.get("role") if isinstance(account, dict) else None
+                    if not self.family_role:
+                        raise RuntimeError("Cannot verify the assigned Music Assistant role")
+                    break
+                if generation != self._generation:
+                    return
             self._authenticated = True
             self._authenticated_at = time.monotonic()
             self._ready_event.set()

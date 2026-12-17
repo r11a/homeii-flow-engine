@@ -49,6 +49,41 @@ separate storage. Old settings previously shared across additional entries are
 not copied automatically, to avoid duplicating schedules and announcements.
 Keep a backup and re-create the intended settings for those entries.
 
+## Family assignments on a shared dashboard
+
+1. Add a HOMEii Flow Engine connection for each person. Give it a unique
+   instance ID and sign in as that person's Music Assistant user. Configure
+   the allowed players and providers in MA. Use a regular MA user for a
+   non-admin. Guests cannot create long-lived tokens in
+   [MA 2.10.15](https://github.com/music-assistant/server/blob/2.10.15/music_assistant/controllers/webserver/auth.py)
+   or [MA 2.11 RC1](https://github.com/music-assistant/server/blob/2.11.0rc1/music_assistant/controllers/webserver/auth.py).
+2. In Home Assistant, go to Settings → Devices & services → HOMEii Flow
+   Engine → Configure → Family member and preferred player. Check the
+   displayed instance, profile and MA role. Select an active HA account and
+   optionally a preferred room from that MA connection. Save and repeat for
+   each person.
+3. Leave both Engine identifiers blank on the shared card and reload it.
+   An explicit card player still takes priority over the preferred room.
+   A preferred room must be visible and available. It follows the normal
+   active-player and pinned-player rules.
+
+The first assignment or **Administrators only** entry enables restricted
+routing for all non-admins, including when an assigned entry is disabled.
+Unassigned non-admins have no Engine route. A non-admin cannot select
+another instance or profile. HA administrators retain explicit routing.
+Automations without an HA user context retain their configured targets.
+HA entity visibility and other integrations remain subject to HA permissions.
+
+Assigning a different member starts separate storage for schedules, media
+caches and preferences. Changing a preferred room keeps that storage.
+Replacing a token or server requires assigning the account again. Use
+**Administrators only** to revoke a member while keeping restricted routing.
+Selecting **Off** on every entry restores the previous shared behavior and
+entry storage. Recheck schedules before returning an entry to shared use.
+The Engine checks the token role through `auth/me` on connection. MA enforces
+player, provider and command permissions. Use separate browser profiles for
+untrusted users because browser storage belongs to the shared HA origin.
+
 ## Additional HA sensors
 
 - Listening scenes: count and IDs for the entry's profile.

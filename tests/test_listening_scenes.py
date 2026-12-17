@@ -20,6 +20,20 @@ class SceneTests(IsolatedAsyncioTestCase):
             async_play_media=AsyncMock(side_effect=play),
             async_record_activity=AsyncMock(), artwork_lighting=SimpleNamespace(configure=AsyncMock(),release_scene=lambda _:None))
 
+    async def test_group_levels_are_opt_in_and_only_affect_joining_members(self):
+        r = self.runtime()
+        r._resolve_ma_player_id = lambda p: p
+        r._player_snapshot_for_entity = lambda p: {"entity_id": p, "attributes": {
+            "can_group_with": ["second", "offline"], "volume_level": 0 if p == "first" else .41}}
+        item = await m.save_scene(r, {"kind": "speaker_group", "name": "Zone", "player": "first",
+                                      "members": ["second", "offline"], "save_levels": True})
+        self.assertEqual(item["levels"]["first"], 0)
+        r.async_player_command.side_effect = [True, ValueError("offline")]
+        result = await m.run_scene(r, {"kind": "speaker_group", "scene_id": item["id"]})
+        self.assertEqual(result["volume_failed"], ["second"])
+        self.assertEqual([a.args[0]["volume_level"] for a in r.async_player_command.await_args_list], [0, .41])
+        r.async_play_media.assert_not_awaited()
+
     async def test_persistence_profile_and_failed_write_rollback(self):
         r = self.runtime()
         item = await m.save_scene(r, {"name":"Morning", "player":"media_player.kitchen", "media_id":"library://playlist/1"})

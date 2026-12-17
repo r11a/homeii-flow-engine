@@ -2143,6 +2143,8 @@ class HomeiiFlowRuntime:
             "engine_version": VERSION,
             "instance_id": resolved_instance,
             "profile_id": resolved_profile,
+            **({"family": {"scope": self.family_scope, "preferred_player": self.family_player}}
+               if getattr(self, "family_scope", None) else {}),
             "interface_preferences": copy.deepcopy(self._storage.get("interface_preferences", {}).get(resolved_profile, {})),
             "capabilities": CAPABILITIES,
             "frontend": {
@@ -2746,8 +2748,11 @@ class HomeiiFlowRuntime:
         media = self.normalize_media_item(current_media, fallback_media_type="track") if current_media else None
         media = media or {}
         entity_id = self._ha_entity_for_ma_player(raw)
-        volume = _maybe_number(_dict_first(raw, "volume_level", "group_volume"))
+        volume = _maybe_number(raw.get("volume_level"))
         volume_level = None if volume is None else max(0.0, min(1.0, volume / 100))
+        group_volume = _maybe_number(raw.get("group_volume"))
+        if group_volume is not None:
+            group_volume = max(0.0, min(1.0, group_volume / 100))
         playback_state = _clean_string(_dict_first(raw, "playback_state", "state")).lower() or "idle"
         if raw.get("available") is False:
             playback_state = "unavailable"
@@ -2768,6 +2773,8 @@ class HomeiiFlowRuntime:
             "available": raw.get("available", True),
             "powered": raw.get("powered", True),
             "volume_level": volume_level,
+            "group_volume": group_volume,
+            "group_volume_muted": raw.get("group_volume_muted"),
             "is_volume_muted": bool(_dict_first(raw, "volume_muted", "group_volume_muted")),
             "shuffle": bool(_dict_first(raw, "shuffle_enabled", "shuffle")),
             "repeat": _clean_string(_dict_first(raw, "repeat_mode", "repeat")) or "off",
@@ -2812,6 +2819,8 @@ class HomeiiFlowRuntime:
             "media_duration": media.get("duration"),
             "media_position": attributes["media_position"],
             "volume_level": volume_level,
+            "group_volume": group_volume,
+            "group_volume_muted": attributes["group_volume_muted"],
             "is_volume_muted": attributes["is_volume_muted"],
             "raw_player_id": player_id,
             **{key: attributes.get(key) for key in ("synced_to", "group_leader", "active_group", "static_group_members", "can_group_with", "supported_features", "sleep_timer_mode", "sleep_timer_expires_at", "source_list", "playback_method")},
@@ -3322,7 +3331,13 @@ class HomeiiFlowRuntime:
     async def async_play_media(self, payload: dict[str, Any], *, configure_player=None) -> dict[str, Any]:
         """Keep only the latest pending immediate selection for each player."""
         player = str(payload.get("player") or payload.get("entity_id") or payload.get("selected_player") or "").strip()
-        if player and str(payload.get("enqueue") or "play") in {"play", "replace", "shuffle"}:
+        immediate = str(payload.get("enqueue") or "play") in {"play", "replace", "shuffle"}
+        append_uris = payload.get("append_uris", [])
+        if (not isinstance(append_uris, list) or len(append_uris) > 2000
+                or any(not isinstance(uri, str) or not uri.strip() for uri in append_uris)
+                or append_uris and (not immediate or payload.get("radio_mode"))):
+            raise ValueError("Play All requires up to 2000 additional media URIs and an immediate selection")
+        if player and immediate:
             if not hasattr(self, "_playback_requests"):
                 self._playback_requests = PlaybackRequests()
             prepare = None
@@ -3338,12 +3353,16 @@ class HomeiiFlowRuntime:
                     await configure_player()
                 return await self._async_execute_play_media(payload, defer_verification=True, before_send=check)
 
-            return await self._playback_requests.run(
+            result = await self._playback_requests.run(
                 self._resolve_ma_player_id(player),
                 execute,
                 self._async_verify_playback_result if payload.get("verify_playback") else None,
                 guarded=True, prepare=prepare,
+                append_uris=append_uris, command=self.async_music_assistant_command,
             )
+            if append_uris:
+                self._bump_snapshot_revision("queue", reason="play_all")
+            return result
         return await self._async_execute_play_media(payload)
 
     async def _async_execute_play_media(self, payload: dict[str, Any], *, defer_verification=False, before_send=None) -> dict[str, Any]:
@@ -3380,10 +3399,6 @@ class HomeiiFlowRuntime:
             }
         )
         active_queue = queue_response.get("data") if isinstance(queue_response, dict) else queue_response
-        if before_send is not None:
-            # The user may have chosen different content or pressed Stop while
-            # MA was resolving the active group. Never dispatch an obsolete play.
-            before_send()
         if isinstance(active_queue, dict):
             before_snapshot = copy.deepcopy(active_queue)
         queue_id = _clean_string(
@@ -3391,7 +3406,11 @@ class HomeiiFlowRuntime:
             if isinstance(active_queue, dict)
             else ""
         ) or ma_player_id
-        shuffle = enqueue == "shuffle"
+        if before_send is not None:
+            # Another selection or Stop may have arrived during queue resolution.
+            before_send(queue_id)
+        shuffle = enqueue == "shuffle" and not radio_mode
+        native_shuffle = shuffle and command_support(capabilities, "player_queues/play_media", "shuffle") is True
         queue_option = {
             "play": "replace",
             "replace": "replace",
@@ -3417,11 +3436,14 @@ class HomeiiFlowRuntime:
                     "media": [media],
                     "option": queue_option,
                     "radio_mode": radio_mode,
+                    **({"shuffle": True} if native_shuffle else {}),
                     **{key: payload[key] for key in ("start_item", "sort_by", "sort_field", "sort_direction", "start_position") if payload.get(key) is not None},
                 },
             }
         )
-        if shuffle and not radio_mode:
+        if shuffle and not native_shuffle:
+            if before_send is not None:
+                before_send()
             await self.async_music_assistant_command(
                 {
                     "command": "player_queues/shuffle",
@@ -3521,14 +3543,50 @@ class HomeiiFlowRuntime:
                 "queue_id": await active_queue_id(),
                 "repeat_mode": repeat if repeat in {"off", "one", "all"} else "off",
             }
-        elif command in {"volume", "volume_set"}:
-            api_command = "players/cmd/volume_set"
-            volume = payload.get("volume_level") if payload.get("volume_level") is not None else payload.get("volume")
-            numeric = float(volume)
-            args["volume_level"] = round(max(0.0, min(1.0, numeric if numeric <= 1 else numeric / 100)) * 100)
-        elif command in {"mute", "unmute", "volume_mute"}:
-            api_command = "players/cmd/volume_mute"
-            args["muted"] = command == "mute" or bool(payload.get("is_volume_muted"))
+        elif command in {"volume", "volume_set", "mute", "unmute", "volume_mute", "group_volume", "group_volume_mute"}:
+            group = command in {"group_volume", "group_volume_mute"}
+            mute = command in {"mute", "unmute", "volume_mute", "group_volume_mute"}
+            api_command = f"players/cmd/{command}" if group else (
+                "players/cmd/volume_mute" if mute else "players/cmd/volume_set"
+            )
+            capabilities = getattr(self, "_ma_capabilities", None)
+            if group:
+                for field in ("player_id", "muted" if mute else "volume_level"):
+                    if command_support(capabilities, api_command, field) is not True:
+                        raise ValueError("Music Assistant has not advertised this group control for the current role")
+                # MA targets the group leader even if the UI selected a follower.
+                snapshot = self._ma_players_by_id.get(player_id, {})
+                player_id = snapshot.get("synced_to") or snapshot.get("group_leader") or player_id
+                args["player_id"] = player_id
+            if mute:
+                if group and not isinstance(payload.get("is_volume_muted"), bool):
+                    raise ValueError("Group mute requires is_volume_muted")
+                args["muted"] = command == "mute" or bool(payload.get("is_volume_muted"))
+            else:
+                level = payload.get("volume_level")
+                numeric = float(level if level is not None else payload.get("volume"))
+                # The card uses 0..1. The HA volume selector uses percent, including 1%.
+                percent = numeric * 100 if numeric < 1 or level is not None and numeric == 1 else numeric
+                if not 0 <= percent <= 100:
+                    raise ValueError("Volume must be between 0 and 100")
+                limit = 100
+                rules = self.active_volume_rule_summaries()
+                if rules:
+                    targets = {player_id}
+                    if group:
+                        # Recheck members when a rule is active. Group volume is the
+                        # loudest member, so the strictest applicable ceiling is safe.
+                        response = await self.async_music_assistant_command({
+                            "command": "players/get", "args": {"player_id": player_id},
+                        })
+                        current = response.get("data", response) if isinstance(response, dict) else None
+                        if not isinstance(current, dict) or not current.get("group_members") or current.get("synced_to"):
+                            raise ValueError("Refresh the speaker group before changing its volume")
+                        targets.update(current["group_members"])
+                    for rule in rules:
+                        if self._resolve_ma_player_id(rule.get("player")) in targets:
+                            limit = min(limit, max(0, int(rule.get("max_volume") or 0)))
+                args["volume_level"] = min(limit, round(percent))
         elif command in {"unjoin", "ungroup"}:
             api_command = "players/cmd/ungroup"
         elif command in {"join", "group"}:
@@ -3595,7 +3653,6 @@ class HomeiiFlowRuntime:
             or payload.get("selected_player")
             or ""
         ).strip()
-        auto_play = bool(payload.get("auto_play", True))
         if not source_player or not target_player:
             raise ValueError("source_player and target_player are required")
         source_id = self._resolve_ma_player_id(source_player)
@@ -3612,6 +3669,9 @@ class HomeiiFlowRuntime:
         target_queue = target_queue_response.get("data") if isinstance(target_queue_response, dict) else target_queue_response
         source_queue_id = _clean_string(_dict_first(source_queue, "queue_id", "player_id") if isinstance(source_queue, dict) else "") or source_id
         target_queue_id = _clean_string(_dict_first(target_queue, "queue_id", "player_id") if isinstance(target_queue, dict) else "") or target_id
+        # Copy starts a new playback session. A move follows the source unless explicitly overridden.
+        source_state = _dict_first(source_queue, "state", "playback_state") if isinstance(source_queue, dict) else None
+        auto_play = payload.get("auto_play", bool(payload.get("copy")) or source_state == "playing")
         if payload.get("copy"):
             result = await copy_queue(self, source_queue_id, target_queue_id, source_queue, auto_play)
             self._bump_snapshot_revision("players", "queue", reason="queue_copy")
@@ -4934,6 +4994,13 @@ class HomeiiFlowRuntime:
             "music/playlists/playlist_tracks",
             "music/artists/artist_albums",
             "music/artists/artist_tracks",
+            "music/artists/top_tracks",
+            "music/artists/top_albums",
+            "music/artists/discography",
+            "music/artists/similar_artists",
+            "music/artists/letter_index",
+            "music/albums/album_versions",
+            "music/tracks/track_versions",
             "music/recommendations",
             "music/tracks/similar_tracks",
             "music/recently_played_items",
@@ -4970,12 +5037,18 @@ class HomeiiFlowRuntime:
             raise ValueError("command is required")
         if not self._music_assistant_command_allowed(command):
             raise ValueError(f"Music Assistant command is not allowed through the card bridge: {command}")
+        if (getattr(self, "_ma_capabilities", None) or {}).get("commands", {}).get(command, {}).get("permitted") is False:
+            raise PermissionError("The current Music Assistant role cannot perform this action")
         if args is None:
             args = {}
         if not isinstance(args, dict):
             raise ValueError("args must be a dictionary")
-        if command == "player_queues/play_index" and hasattr(self, "_playback_requests"):
-            self._playback_requests.cancel_preparation(args.get("queue_id"))
+        if hasattr(self, "_playback_requests"):
+            if command in {"player_queues/play_index", "player_queues/clear"}:
+                self._playback_requests.cancel_queue(args.get("queue_id"))
+            elif command == "player_queues/transfer":
+                self._playback_requests.cancel_queue(args.get("source_queue_id"))
+                self._playback_requests.cancel_queue(args.get("target_queue_id"))
         cacheable = self._music_assistant_command_cacheable(command)
         cache_key = self._music_assistant_command_cache_key(command, args) if cacheable else ""
         cache_worker = bool(payload.get("_homeii_cache_worker"))
@@ -5634,7 +5707,7 @@ class HomeiiFlowRuntime:
         """Keep every queue control and display field, without provider blobs or aliases."""
         fields = {"queue_id", "queue_item_id", "queue_service_id", "queue_item_id_trusted", "id", "item_id", "uri",
                   "media_type", "type", "name", "title", "version", "duration", "sort_index", "index", "position",
-                  "available", "favorite", "artist", "album_name", "provider", "provider_label", "explicit",
+                  "available", "favorite", "artist", "album_name", "provider", "provider_label", "explicit", "added_by_autoplay",
                   "resume_position_ms", "fully_played", "chapter", "chapter_id", "start", "end", "image", "image_url", "homeii_artwork_url"}
         def item(value, depth=0):
             if not isinstance(value, dict) or depth > 4:

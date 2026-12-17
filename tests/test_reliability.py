@@ -25,7 +25,7 @@ tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
 helpers = {"_dict_first", "_clean_string", "_safe_list", "_maybe_number", "_first_non_empty", "_safe_id_part", "_utc_iso", "_playback_snapshot_changed"}
 methods = {"_music_assistant_command_allowed", "_music_assistant_command_cacheable", "_music_assistant_command_cache_key", "async_music_assistant_command", "cached_stats", "stats", "_ha_entity_for_ma_player", "_normalize_ma_player", "_player_readiness", "async_players_snapshot", "async_play_media", "_try_music_queue_command_bridge", "normalize_queue_response", "_queue_payload_root", "_queue_payload_items", "_queue_payload_expected_count", "_resolve_ma_player_id", "is_music_assistant_player"}
 methods.update({"_media_type_command_roots", "_music_library_command_attempts", "_try_music_library_command_bridge", "_library_cache_entry", "_library_response", "async_get_library"})
-methods.add("async_transfer_queue")
+methods.update({"async_transfer_queue", "async_player_command"})
 methods.update({"async_now_playing_snapshot", "async_get_queue", "_read_players_snapshot", "_read_now_playing", "_share_snapshot_read"})
 methods.add("_compact_queue_snapshot")
 methods.update({"_async_execute_play_media", "_async_verify_playback_result"})
@@ -156,6 +156,113 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             "limit": 50, "offset": 100, "sort_field": "name",
             "sort_direction": "desc", "album_artists_only": True,
         })
+
+    async def test_transfer_preserves_pause_and_honors_overrides(self):
+        for state, override, expected in (("paused", None, False), ("playing", None, True), ("playing", False, False), ("paused", True, True)):
+            r = self.runtime
+            async def command(request):
+                return {"data": {"queue_id": request["args"].get("player_id"), "state": state}}
+            r.async_music_assistant_command = AsyncMock(side_effect=command)
+            payload = {"source_player": "a", "target_player": "b"}
+            if override is not None:
+                payload["auto_play"] = override
+            result = await r.async_transfer_queue(payload)
+            self.assertIs(result["auto_play"], expected)
+            self.assertIs(r.async_music_assistant_command.call_args.args[0]["args"]["auto_play"], expected)
+
+    def test_group_level_is_distinct_and_autoplay_origin_survives_compaction(self):
+        r = self.runtime
+        player = r._normalize_ma_player({"player_id": "leader", "volume_level": 1, "group_volume": 64})
+        self.assertEqual(player["volume_level"], .01)
+        self.assertEqual(player["attributes"]["group_volume"], .64)
+        del r.normalize_media_item
+        r._media_artists_text = lambda _: ""
+        r._proxied_artwork_url = lambda *_: ""
+        queue = r.normalize_queue_response({"current_index": 0, "items": [
+            {"queue_item_id": "auto", "name": "Track", "added_by_autoplay": True},
+            {"queue_item_id": "user", "name": "Track", "added_by_autoplay": False},
+        ]})
+        compact = r._compact_queue_snapshot({"normalized": queue})["normalized"]
+        self.assertIs(compact["current_item"]["added_by_autoplay"], True)
+        self.assertIs(compact["items"][1]["added_by_autoplay"], False)
+
+    async def test_group_controls_target_leader_preserve_limits_and_enforce_role(self):
+        r = self.runtime
+        r._ma_capabilities = {"discovery": {"commands": True}, "commands": {
+            "players/cmd/group_volume": {"parameters": ["player_id", "volume_level"]},
+            "players/cmd/group_volume_mute": {"parameters": ["player_id", "muted"]},
+        }}
+        r._ma_players_by_id["child"] = {"raw_player_id": "child", "synced_to": "leader"}
+        r.active_volume_rule_summaries = lambda: []
+        r.async_music_assistant_command = AsyncMock(return_value={"data": {"group_members": ["leader", "child"]}})
+        payload = {"command": "group_volume", "player": "child", "volume_level": .68}
+        await r.async_player_command(payload)
+        r.async_music_assistant_command.assert_awaited_once_with({"command": "players/cmd/group_volume", "args": {"player_id": "leader", "volume_level": 68}})
+        await r.async_player_command({"command": "group_volume_mute", "player": "child", "is_volume_muted": False})
+        self.assertEqual(r.async_music_assistant_command.call_args.args[0], {"command": "players/cmd/group_volume_mute", "args": {"player_id": "leader", "muted": False}})
+        r.active_volume_rule_summaries = lambda: [{"player": "child", "max_volume": 31}]
+        await r.async_player_command(payload)
+        self.assertEqual(r.async_music_assistant_command.call_args.args[0]["args"]["volume_level"], 31)
+        await r.async_player_command({**payload, "command": "volume"})
+        self.assertEqual(r.async_music_assistant_command.call_args.args[0]["args"], {"player_id": "child", "volume_level": 31})
+        r.async_music_assistant_command.reset_mock()
+        r._ma_capabilities["commands"]["players/cmd/group_volume"]["permitted"] = False
+        with self.assertRaises(ValueError):
+            await r.async_player_command(payload)
+        r.async_music_assistant_command.assert_not_awaited()
+
+    async def test_play_all_starts_first_then_batches_in_order_with_native_shuffle(self):
+        r = self.runtime
+        r._ma_capabilities = {"discovery": {"commands": True}, "commands": {
+            "player_queues/play_media": {"parameters": ["queue_id", "media", "shuffle"]},
+        }}
+        r.async_music_assistant_command = AsyncMock(return_value={"data": {"queue_id": "leader"}})
+        tail = [f"library://track/{i}" for i in range(1, 135)]
+        await r.async_play_media({"player": "child", "media_id": "library://track/0", "enqueue": "shuffle", "append_uris": tail})
+        writes = [c.args[0]["args"] for c in r.async_music_assistant_command.call_args_list if c.args[0]["command"] == "player_queues/play_media"]
+        self.assertEqual(writes[0], {"queue_id": "leader", "option": "replace", "media": ["library://track/0"], "shuffle": True, "radio_mode": False})
+        self.assertEqual(writes[1:], [{"queue_id": "leader", "option": "add", "media": tail[:100]},
+                                      {"queue_id": "leader", "option": "add", "media": tail[100:]}])
+        self.assertFalse(any(c.args[0]["command"] == "player_queues/shuffle" for c in r.async_music_assistant_command.call_args_list))
+
+    async def test_play_all_stops_when_group_changes_or_new_selection_replaces_it(self):
+        for action in ("new_selection", "changed_queue"):
+            r = self.runtime
+            wait, resume = asyncio.Event(), asyncio.Event()
+            async def command(payload):
+                if payload["command"] == "player_queues/play_media" and payload["args"]["media"] == ["first"]:
+                    wait.set()
+                    await resume.wait()
+                return {"data": {"queue_id": "new_owner" if action == "changed_queue" and resume.is_set() else "leader"}}
+            r.async_music_assistant_command = AsyncMock(side_effect=command)
+            first = asyncio.create_task(r.async_play_media({"player": "child", "media_id": "first", "append_uris": ["tail"]}))
+            await asyncio.wait_for(wait.wait(), .5)
+            if action == "new_selection":
+                await r.async_play_media({"player": "leader", "media_id": "replacement"})
+            resume.set()
+            with self.assertRaises(namespace["PlaybackSuperseded"]):
+                await first
+            self.assertFalse(any(c.args[0]["args"].get("option") == "add" for c in r.async_music_assistant_command.call_args_list))
+
+    async def test_slow_follower_resolution_cannot_overwrite_a_newer_leader_selection(self):
+        r = self.runtime
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def command(request):
+            if request["args"].get("player_id") == "child":
+                started.set()
+                await resume.wait()
+            return {"data": {"queue_id": "leader"}}
+
+        r.async_music_assistant_command = AsyncMock(side_effect=command)
+        first = asyncio.create_task(r.async_play_media({"player": "child", "media_id": "old", "append_uris": ["old_tail"]}))
+        await asyncio.wait_for(started.wait(), .5)
+        await r.async_play_media({"player": "leader", "media_id": "new"})
+        resume.set()
+        with self.assertRaises(namespace["PlaybackSuperseded"]):
+            await first
+        self.assertEqual([c.args[0]["args"]["media"] for c in r.async_music_assistant_command.call_args_list
+                          if c.args[0]["command"] == "player_queues/play_media"], [["new"]])
 
     async def test_transfer_reads_source_and_target_queues_concurrently(self):
         runtime = Runtime()

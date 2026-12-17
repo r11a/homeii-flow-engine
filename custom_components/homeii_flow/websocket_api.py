@@ -9,10 +9,11 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.websocket_api import ActiveConnection
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import Unauthorized
 
-from .const import CONF_INSTANCE_ID, CONF_PROFILE_ID, DOMAIN, EVENT_MUSIC_ASSISTANT
+from .const import CONF_INSTANCE_ID, CONF_PROFILE_ID, EVENT_MUSIC_ASSISTANT
 from .runtime import HomeiiFlowRuntime
-from .instance_registry import resolve_runtime
+from .instance_registry import FamilyAccessDenied, resolve_session
 from .radio_directory import search_stations
 from .listening_scenes import list_scenes, save_scene, run_scene, delete_scene
 from .saved_playlists import list_playlists, save_playlist, play_playlist, delete_playlist
@@ -20,8 +21,12 @@ from .interface_preferences import read_preferences, save_preferences, read_whee
 
 
 def _runtime(hass: HomeAssistant, msg: dict[str, Any]) -> HomeiiFlowRuntime:
-    """Return the shared runtime."""
-    return resolve_runtime(hass.data[DOMAIN], msg.get(CONF_INSTANCE_ID))
+    """Use HA's authenticated WebSocket context, never identity fields in msg."""
+    connection = websocket_api.current_connection.get()
+    try:
+        return resolve_session(hass, connection.user if connection else None, msg)
+    except FamilyAccessDenied as error:
+        raise Unauthorized(str(error)) from error
 
 
 def _command_payload(msg: dict[str, Any]) -> dict[str, Any]:
@@ -127,6 +132,11 @@ def websocket_subscribe_music_assistant_events(
         data = event.data if isinstance(event.data, dict) else {}
         if data.get("homeii_instance_id") != primary.instance_id:
             return
+        try:
+            if resolve_session(hass, connection.user, dict(msg)) is not runtime:
+                return
+        except (FamilyAccessDenied, ValueError):
+            return
         kind = str(data.get("kind") or "")
         signal: dict[str, Any] = {"kind": kind, "event": str(data.get("event") or "")}
         if kind == "connection":
@@ -162,6 +172,8 @@ async def websocket_get_bootstrap(hass: HomeAssistant, connection: ActiveConnect
             profile_id=msg.get(CONF_PROFILE_ID),
         )
         connection.send_result(msg["id"], result)
+    except Unauthorized as error:
+        connection.send_error(msg["id"], "unauthorized", str(error))
     except Exception as err:  # noqa: BLE001 - handshake failures must be explicit
         connection.send_error(msg["id"], getattr(err, "code", "bootstrap_failed"), str(err))
 
@@ -273,6 +285,7 @@ async def websocket_run_orchestration_once(
         vol.Optional("media_type"): str,
         vol.Optional("media_content_type"): str,
         vol.Optional("enqueue", default="play"): str,
+        vol.Optional("append_uris"): vol.All([str], vol.Length(max=2000)),
         vol.Optional("radio_mode", default=False): bool,
         vol.Optional("start_item"): vol.Any(str, dict),
         vol.Optional("sort_by"): str,
@@ -414,7 +427,7 @@ async def websocket_queue_action(
         vol.Optional("target_player"): str,
         vol.Optional("target_entity_id"): str,
         vol.Optional("entity_id"): str,
-        vol.Optional("auto_play", default=True): bool,
+        vol.Optional("auto_play"): bool,
         vol.Optional("copy", default=False): bool,
     }
 )
@@ -804,8 +817,9 @@ async def websocket_clear_volume_rules(
 ) -> None:
     """Clear volume rules."""
     try:
+        runtime = _runtime(hass, msg)
         profile_id = str(msg.get(CONF_PROFILE_ID) or "default")
-        connection.send_result(msg["id"], await _runtime(hass, msg).async_clear_volume_rules(profile_id))
+        connection.send_result(msg["id"], await runtime.async_clear_volume_rules(profile_id))
     except Exception as err:  # noqa: BLE001 - surfaced to frontend diagnostics
         connection.send_error(msg["id"], getattr(err, "code", "volume_rules_clear_failed"), str(err))
 
@@ -1087,6 +1101,7 @@ async def websocket_saved_playlists(hass, connection, msg):
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/scenes", **BASE_SCHEMA,
     vol.Optional("action", default="list"): vol.In(["list", "save", "run", "delete"]),
     vol.Optional("kind"): vol.In(["speaker_group"]),
+    vol.Optional("save_levels"): bool,
     vol.Optional("scene_id"): str, vol.Optional("name"): str, vol.Optional("player"): str,
     vol.Optional("media_id"): str, vol.Optional("members"): [str], vol.Optional("lights"): [str],
     vol.Optional("volume"): vol.Any(None, vol.All(vol.Coerce(float), vol.Range(min=0,max=100)))})

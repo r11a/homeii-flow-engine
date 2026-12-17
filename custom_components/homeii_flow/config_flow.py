@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
 import voluptuous as vol
 from aiohttp import ClientError, ClientTimeout
@@ -12,6 +13,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import selector
 from .onboarding_auth import create_onboarding_token, is_ha_interface_url
+from .exceptions import HomeiiFlowServiceUnavailable
 
 from .const import (
     CONF_ENABLE_EXPERIMENTAL,
@@ -38,6 +40,7 @@ MEDIA_TYPES = {
 
 MENU_OPTIONS = {
     "general": "General settings",
+    "family": "Family member and preferred player",
     "add_volume_rule": "Add volume rule",
     "delete_volume_rule": "Delete volume rule",
     "add_schedule": "Add schedule",
@@ -110,9 +113,9 @@ async def _validate_music_assistant_api(hass: Any, url: str, token: str) -> str 
     return None
 
 
-def _runtime_from_hass(hass: Any) -> Any | None:
+def _runtime_from_hass(hass: Any, config_entry: config_entries.ConfigEntry) -> Any | None:
     """Return the loaded runtime, if available."""
-    runtime = hass.data.get(DOMAIN, {}).get("runtime")
+    runtime = hass.data.get(DOMAIN, {}).get("instance_runtimes", {}).get(config_entry.entry_id)
     if runtime is not None and hasattr(runtime, "music_assistant_players_snapshot"):
         return runtime
     return None
@@ -231,7 +234,7 @@ class HomeiiFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     str(user_input.get("password") or ""),
                 )
             except ValueError as err:
-                errors["base"] = str(err) if str(err) in {"invalid_url", "unsupported_ma_version", "ma_ingress_url"} else "automatic_login_failed"
+                errors["base"] = str(err) if str(err) in {"invalid_url", "unsupported_ma_version", "ma_ingress_url", "family_guest"} else "automatic_login_failed"
             except (ClientError, TimeoutError):
                 errors["base"] = "cannot_connect"
             else:
@@ -345,6 +348,8 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
                 return self.async_create_entry(title="", data=dict(self._config_entry.options))
             if action == "run_orchestration":
                 return await self.async_step_run_orchestration()
+            if action == "family":
+                return await self.async_step_family()
             if action == "general":
                 return await self.async_step_general()
             if action == "add_volume_rule":
@@ -365,6 +370,65 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema({vol.Required("action", default="general"): vol.In(MENU_OPTIONS)}),
+        )
+
+    async def async_step_family(self, user_input=None):
+        """Assign this connection to one active HA user. HA manages admin access to options."""
+        entry = self._config_entry
+        runtime = _runtime_from_hass(self.hass, entry)
+        users = {user.id: user for user in await self.hass.auth.async_get_users()
+                 if user.is_active and not user.system_generated}
+        choices = {"off": "Off for this entry", "admin_only": "Administrators only"}
+        choices.update({key: f"{user.name or 'User'} ({key[:8]})" for key, user in users.items()})
+        current = entry.options.get("family_user_id", "off")
+        players = {"automatic": "Automatic"}
+        role = None
+        if runtime and runtime.entries:
+            try:
+                role = (await runtime.async_ma_capabilities(refresh=True)).get("user", {}).get("role")
+                snapshot = await runtime.async_players_snapshot()
+                players.update({item["entity_id"]: item.get("friendly_name") or item["entity_id"]
+                                for item in snapshot.get("players", []) if item.get("entity_id")})
+            except (ClientError, TimeoutError, RuntimeError, ValueError, HomeiiFlowServiceUnavailable):
+                pass  # Administrators can still revoke access if MA is offline.
+        errors = {}
+        if user_input is not None:
+            selected = str(user_input.get("family_user_id") or "")
+            preferred = str(user_input.get("family_player") or "automatic")
+            if selected not in choices:
+                errors["family_user_id"] = "family_user_unavailable"
+            elif selected in users:
+                if any(other.entry_id != entry.entry_id and other.options.get("family_user_id") == selected
+                       for other in self.hass.config_entries.async_entries(DOMAIN)):
+                    errors["family_user_id"] = "family_duplicate"
+                elif role == "guest":
+                    errors["base"] = "family_guest"
+                elif role != "user" and not (users[selected].is_admin and role == "admin"):
+                    errors["base"] = "family_role"
+                elif preferred not in players:
+                    errors["family_player"] = "family_player_unavailable"
+            if not errors:
+                updated = dict(entry.options)
+                for key in ("family_user_id", "family_scope", "family_player"):
+                    updated.pop(key, None)
+                if selected != "off":
+                    updated["family_user_id"] = selected
+                if selected in users:
+                    scope = entry.options.get("family_scope") if current == selected else None
+                    updated["family_scope"] = scope or uuid4().hex
+                    updated["family_player"] = preferred if preferred != "automatic" else ""
+                return self.async_create_entry(title="", data=updated)
+
+        preferred = entry.options.get("family_player", "")
+        return self.async_show_form(
+            step_id="family",
+            description_placeholders={"instance": entry.data.get(CONF_INSTANCE_ID, DEFAULT_INSTANCE_ID),
+                                      "role": role or "unavailable", "profile": _profile_id(entry)},
+            data_schema=vol.Schema({
+                vol.Required("family_user_id", default=current if current in choices else "admin_only"): vol.In(choices),
+                vol.Required("family_player", default=preferred if preferred in players else "automatic"): vol.In(players),
+            }),
+            errors=errors,
         )
 
     async def async_step_general(
@@ -410,6 +474,15 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
                 if connection_error:
                     errors["base"] = connection_error
             if not errors:
+                if updated.get("family_scope") and (
+                    entered_token and entered_token != existing_token
+                    or any(updated.get(key, "") != self._config_entry.options.get(key, self._config_entry.data.get(key, ""))
+                           for key in (CONF_MUSIC_ASSISTANT_URL, CONF_MUSIC_ASSISTANT_EXTERNAL_URL))
+                ):
+                    # A token or server change must be explicitly assigned again.
+                    updated["family_user_id"] = "admin_only"
+                    updated.pop("family_scope")
+                    updated.pop("family_player", None)
                 return self.async_create_entry(title="", data=updated)
 
         return self.async_show_form(
@@ -448,7 +521,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Add or update a volume rule."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         players = _player_choices(runtime)
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -493,7 +566,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Delete one volume rule."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         choices = _volume_rule_choices(runtime, _profile_id(self._config_entry))
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -522,7 +595,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Add or update a schedule."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         players = _player_choices(runtime)
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -573,7 +646,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Delete one schedule."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         choices = _schedule_choices(runtime, _profile_id(self._config_entry))
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -602,7 +675,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Run one stored schedule immediately."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         choices = _schedule_choices(runtime, _profile_id(self._config_entry))
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -634,7 +707,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Add or update a one-shot timer."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         players = _player_choices(runtime)
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -675,7 +748,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Delete one timer."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         choices = _timer_choices(runtime, _profile_id(self._config_entry))
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -704,7 +777,7 @@ class HomeiiFlowOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Run one orchestration pass."""
-        runtime = _runtime_from_hass(self.hass)
+        runtime = _runtime_from_hass(self.hass, self._config_entry)
         if runtime is not None:
             await runtime.async_tick_orchestration()
         return await self.async_step_init()

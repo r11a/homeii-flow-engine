@@ -39,6 +39,8 @@ async def create_onboarding_token(session, url, username, password):
                     if not isinstance(result, dict) or result.get('message_id') != message_id:
                         continue
                     if result.get('error') or result.get('error_code'):
+                        if name == 'auth/token/create' and 'guest' in str(result.get('details') or result.get('error') or '').lower():
+                            raise ValueError('family_guest')
                         raise ValueError('automatic_login_failed')
                     return result.get('result')
             login = await command('auth/login', {'username': username, 'password': password, 'provider_id': 'builtin', 'device_name': 'HOMEii Flow Engine setup'})

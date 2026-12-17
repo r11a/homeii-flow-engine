@@ -90,6 +90,8 @@ class PlaybackRequests:
         self._intents = {}
         self._started = {}
         self._preparing = {}
+        self._queue_selections = {}
+        self._sequence = 0
         self._playlist_reads = {}
         self.playlist_timeout = 4.0
         self.startup_timeout = 8.0
@@ -130,11 +132,21 @@ class PlaybackRequests:
         if ticket is not None and self._latest.get(player) is ticket:
             self._latest.pop(player, None)
 
-    async def run(self, player, execute, verify=None, *, guarded=False, prepare=None):
+    def cancel_queue(self, queue_id):
+        """A transfer, queue clear or explicit queue selection supersedes Play All."""
+        self.cancel_preparation(queue_id)
+        if self._latest:
+            self._sequence += 1
+            self._queue_selections[queue_id] = self._sequence
+
+    async def run(self, player, execute, verify=None, *, guarded=False, prepare=None, append_uris=None, command=None):
         ticket = object()
+        self._sequence += 1
+        sequence = self._sequence
         self._latest[player] = ticket
         self._intents[player] = ticket
         lock = self._locks.setdefault(player, asyncio.Lock())
+        owning_queue = None
         try:
             if prepare is not None:
                 self._preparing[player] = ticket
@@ -151,10 +163,17 @@ class PlaybackRequests:
                 # rather than letting every intermediate selection reach MA.
                 dispatched = not guarded
 
-                def before_send():
-                    nonlocal dispatched
+                def before_send(queue_id=None):
+                    nonlocal dispatched, owning_queue
                     if self._latest.get(player) is not ticket:
                         raise PlaybackSuperseded("A newer media selection replaced this request.")
+                    # A follower can finish resolving its queue after a newer
+                    # selection on the leader. Preserve request order across both ids.
+                    if self._queue_selections.get(queue_id or owning_queue, 0) > sequence:
+                        raise PlaybackSuperseded("A newer selection replaced this queue.")
+                    if queue_id:
+                        owning_queue = queue_id
+                        self._queue_selections[queue_id] = sequence
                     dispatched = True
 
                 try:
@@ -165,16 +184,40 @@ class PlaybackRequests:
             # Only the native mutation needs serialization. A slow readback
             # must not hold Stop/Pause behind an already accepted Play.
             def check_current():
-                if self._intents.get(player) is not ticket:
+                if (self._intents.get(player) is not ticket
+                        or owning_queue and self._queue_selections.get(owning_queue) != sequence):
                     raise PlaybackSuperseded("A newer playback command replaced this request.")
             if verify is not None:
                 check_current()
                 result = await verify(result, check_current)
                 check_current()
+            if append_uris:
+                # A slow source resolution must not monopolize the transport lock.
+                # Only serialize actual queue writes and never replay a failed chunk.
+                confirmed_item = ((result.get("player_after") or {}).get("current_item") or {}).get("queue_item_id")
+                for offset in range(0, len(append_uris), 100):
+                    check_current()
+                    response = await command({
+                        "command": "player_queues/get_active_queue", "args": {"player_id": player},
+                    })
+                    queue = response.get("data", response) if isinstance(response, dict) else None
+                    if not owning_queue or not isinstance(queue, dict) or queue.get("queue_id") != owning_queue:
+                        raise PlaybackSuperseded("The active queue changed during Play All.")
+                    current_item = (queue.get("current_item") or {}).get("queue_item_id")
+                    if confirmed_item and current_item and confirmed_item != current_item:
+                        raise PlaybackSuperseded("The current selection changed during Play All.")
+                    async with lock:
+                        check_current()
+                        await command({"command": "player_queues/play_media", "args": {
+                            "queue_id": owning_queue, "option": "add", "media": append_uris[offset:offset+100],
+                        }})
+                check_current()
             return result
         finally:
             if self._latest.get(player) is ticket:
                 self._latest.pop(player, None)
+            if not self._latest:
+                self._queue_selections.clear()
 
     async def transport(self, player, command, execute, read_player):
         """Do not lose Pause while MA still reports the starting device as idle.
@@ -185,7 +228,7 @@ class PlaybackRequests:
         """
         ticket = object()
         self._intents[player] = ticket
-        self.cancel_preparation(player)
+        self.cancel_queue(player)
         if command == "stop":
             # Do not start a queued selection after the user has pressed Stop.
             self._latest.pop(player, None)

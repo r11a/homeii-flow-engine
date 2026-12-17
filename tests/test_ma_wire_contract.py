@@ -121,6 +121,23 @@ class WireContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(events), 4)
         self.assertNotIn("private", repr(events))
 
+    async def test_family_role_is_confirmed_by_the_authenticated_socket(self):
+        async def role(socket, data):
+            self.assertEqual(data["command"], "auth/me")
+            await socket.send_json({"message_id": data["message_id"], "result": {"role": "guest", "username": "private"}})
+        self.reply = role
+        for version, schema in [("2.10.15", 65), ("2.11.0", 66)]:
+            self.version, self.schema = version, schema
+            client = Client(self.session, self.events.append)
+            self.clients.append(client)
+            client.family_session = True
+            client.configure(self.url, "wire-test-token")
+            await asyncio.wait_for(client._ready_event.wait(), 2)
+            self.assertEqual(client.family_role, "guest")
+            self.assertNotIn("private", repr(client.snapshot()))
+            await client.async_stop()
+            self.assertIsNone(client.family_role)
+
     async def test_guest_and_member_denials_remain_explicit_without_retry(self):
         client, runtime = await self.connect()
         for role, command, args in (

@@ -452,6 +452,8 @@ player_command:
             - clear_playlist
             - shuffle
             - volume_set
+            - group_volume
+            - group_volume_mute
             - mute
             - unmute
             - autoplay
@@ -485,9 +487,14 @@ player_command:
       description: Enable smooth transitions on the active Music Assistant queue.
       selector:
         boolean:
+    is_volume_muted:
+      name: Muted
+      description: Mute or unmute every group member for the group_volume_mute command.
+      selector:
+        boolean:
     volume:
       name: Volume
-      description: Volume percentage for volume_set.
+      description: Volume percentage for volume_set or group_volume.
       selector:
         number:
           min: 0
@@ -526,8 +533,7 @@ transfer_queue:
           domain: media_player
     auto_play:
       name: Auto play
-      description: Start playback on the target player after transfer.
-      default: true
+      description: Start playback on the target. Omit to preserve the source playback state when moving a queue.
       selector:
         boolean:
     copy:

@@ -29,7 +29,7 @@ class CommandLifetimeTests(IsolatedAsyncioTestCase):
 
     async def test_late_playlist_reply_prevents_stale_commands_piling_up(self):
         with self.assertRaises(RuntimeError) as caught:
-            await self.client.async_command('player_queues/play_media', {'queue_id': 'shower', 'media': ['radio_playlist://playlist/seed']}, timeout=.01)
+            await self.client.async_command('player_queues/play_media', {'queue_id': 'shower', 'media': ['radio_playlist://playlist/seed']}, timeout=.1)
         self.assertEqual(caught.exception.code, 'ma_playback_pending')
         message_id = self.client._ws.send_json.call_args.args[0]['message_id']
         for command, args in (
@@ -52,8 +52,11 @@ class CommandLifetimeTests(IsolatedAsyncioTestCase):
         self.assertEqual(await self.client.async_command('players/cmd/next', {'player_id': 'shower'}), 'accepted')
 
     async def test_pending_playlist_keeps_reads_volume_and_other_rooms_available(self):
-        with self.assertRaises(RuntimeError):
-            await self.client.async_command('player_queues/play_media', {'queue_id': 'shower'}, timeout=.01)
+        # The timeout must occur after dispatch, even on coarse Windows clocks.
+        with self.assertRaises(RuntimeError) as caught:
+            await self.client.async_command('player_queues/play_media', {'queue_id': 'shower'}, timeout=.1)
+        self.assertEqual(caught.exception.code, 'ma_playback_pending')
+        self.client._ws.send_json.assert_awaited_once()
         self.assertIn('shower', self.client._pending_playback)
         async def respond(payload):
             self.client._dispatch_command_response({'message_id': payload['message_id'], 'result': 'ok'})
@@ -71,7 +74,7 @@ class CommandLifetimeTests(IsolatedAsyncioTestCase):
 
     async def test_late_playlist_error_releases_guard_without_replay(self):
         with self.assertRaises(RuntimeError):
-            await self.client.async_command('player_queues/play_media', {'queue_id': 'shower'}, timeout=.01)
+            await self.client.async_command('player_queues/play_media', {'queue_id': 'shower'}, timeout=.1)
         self.assertIn('shower', self.client._pending_playback)
         message_id = self.client._ws.send_json.call_args.args[0]['message_id']
         self.client._dispatch_command_response({'message_id': message_id, 'error_code': 25, 'details': 'Rate limited'})
@@ -96,7 +99,7 @@ class CommandLifetimeTests(IsolatedAsyncioTestCase):
 
     async def test_overlapping_native_selections_keep_guard_until_both_replies(self):
         results=await asyncio.gather(*(
-            self.client.async_command('player_queues/play_media', {'queue_id': 'shower'}, timeout=.01)
+            self.client.async_command('player_queues/play_media', {'queue_id': 'shower'}, timeout=.1)
             for _ in range(2)
         ),return_exceptions=True)
         self.assertTrue(all(isinstance(result,RuntimeError) for result in results))
@@ -113,7 +116,7 @@ class CommandLifetimeTests(IsolatedAsyncioTestCase):
 
     async def test_group_follower_resolves_active_queue_before_transport_after_timeout(self):
         with self.assertRaises(RuntimeError):
-            await self.client.async_command('player_queues/play_media', {'queue_id':'leader'},timeout=.01)
+            await self.client.async_command('player_queues/play_media', {'queue_id':'leader'},timeout=.1)
         async def reply(payload):
             self.client._dispatch_command_response({'message_id':payload['message_id'],'result':{'queue_id':'leader'}})
         self.client._ws.send_json.side_effect=reply

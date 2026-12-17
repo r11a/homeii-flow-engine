@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_registry import async_get as async_get_entity_
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import async_get_runtime
+from .instance_registry import check_entity_session
 from .const import CONF_INSTANCE_ID, CONF_PROFILE_ID, DEFAULT_INSTANCE_ID, DEFAULT_PROFILE_ID, DOMAIN, NAME, SIGNAL_ENGINE_UPDATED, VERSION
 from .runtime import HomeiiFlowRuntime
 
@@ -189,6 +190,7 @@ class HomeiiFlowVolumeRuleNumber(NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Update the backing volume rule maximum."""
+        await check_entity_session(self)
         rule = self._rule()
         if rule is None:
             return
@@ -268,6 +270,7 @@ class HomeiiFlowScreensaverTimeoutNumber(NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Update the system screensaver idle timeout."""
+        await check_entity_session(self)
         seconds = int(max(15, min(3600, round(float(value)))))
         await self._runtime.async_set_screensaver_config(
             {CONF_PROFILE_ID: self._profile_id, "timeout_seconds": seconds}

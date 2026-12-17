@@ -58,7 +58,8 @@
       "no_schedules": "No schedules are configured.",
       "invalid_days": "Days must be comma separated numbers from 0 to 6, where Sunday is 0.",
       "automatic_login_failed": "MA sign-in or token creation failed. Check your local MA credentials, or go back and use manual token setup.",
-      "ma_ingress_url": "This is a Home Assistant dashboard/Ingress address, not the Music Assistant API. Enter the direct MA server address, usually http://YOUR-MA-IP:8095. Opening MA from the HA sidebar does not give you its API address."
+      "ma_ingress_url": "This is a Home Assistant dashboard/Ingress address, not the Music Assistant API. Enter the direct MA server address, usually http://YOUR-MA-IP:8095. Opening MA from the HA sidebar does not give you its API address.",
+      "family_guest": "Music Assistant guests cannot create long-lived tokens. Use a regular MA user with the desired player and provider restrictions."
     },
     "abort": {
       "already_configured": "This HOMEii Flow Engine instance is already configured"
@@ -85,7 +86,7 @@
         },
         "data_description": {
           "music_assistant_external_url": "Optional HTTPS fallback. Do not use the Home Assistant ingress page.",
-          "music_assistant_token": "Leave blank to keep the currently stored token.",
+          "music_assistant_token": "Leave blank to keep the currently stored token. Changing the token or server moves an assigned connection to Administrators only. Assign the member again after verifying the account.",
           "profile_id": "Default namespace for Engine policies and stored schedules. Leave default for normal use. It is not your Music Assistant login/profile. Cards using a custom Engine profile must use the matching profile ID."
         }
       },
@@ -142,6 +143,14 @@
         "data": {
           "id": "Schedule"
         }
+      },
+      "family": {
+        "title": "Family member and preferred player",
+        "description": "Connection {instance} uses the Music Assistant {role} role and HOMEii profile {profile}. Assign one Home Assistant user per connection. Use that person's own Music Assistant account. Choose a regular MA user for a non-admin. Guests cannot create long-lived tokens.\n\nWith any assignment or administrators-only entry, all non-admins need their own assignment. Each new assignment starts with separate preferences, schedules and caches. Off on every entry restores shared access.",
+        "data": {
+          "family_user_id": "Home Assistant account",
+          "family_player": "Preferred Music Assistant player"
+        }
       }
     },
     "error": {
@@ -158,7 +167,12 @@
       "no_schedules": "No schedules are configured.",
       "schedule_run_failed": "The selected schedule was found but playback failed. Check the integration diagnostics for the last schedule action.",
       "invalid_days": "Days must be comma separated numbers from 0 to 6, where Sunday is 0.",
-      "ma_ingress_url": "This is a Home Assistant dashboard/Ingress address, not the Music Assistant API. Enter the direct MA server address, usually http://YOUR-MA-IP:8095. Opening MA from the HA sidebar does not give you its API address."
+      "ma_ingress_url": "This is a Home Assistant dashboard/Ingress address, not the Music Assistant API. Enter the direct MA server address, usually http://YOUR-MA-IP:8095. Opening MA from the HA sidebar does not give you its API address.",
+      "family_role": "Cannot verify a suitable Music Assistant account. Choose a regular MA user for a non-admin.",
+      "family_duplicate": "This person already has an assignment. Change that entry to Administrators only first.",
+      "family_user_unavailable": "Select an active Home Assistant user.",
+      "family_player_unavailable": "Select a player available to this Music Assistant account.",
+      "family_guest": "Music Assistant guests cannot create long-lived tokens. Use a regular MA user with the desired player and provider restrictions."
     }
   }
 }

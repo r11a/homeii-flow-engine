@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "homeii_flow"
 NAME = "HOMEii Flow Engine"
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 MUSIC_ASSISTANT_SCHEMA_MIN = 63
 MUSIC_ASSISTANT_SCHEMA_VALIDATED = 63
@@ -32,6 +32,9 @@ EVENT_MUSIC_ASSISTANT = f"{DOMAIN}_music_assistant_event"
 SIGNAL_ENGINE_UPDATED = f"{DOMAIN}_updated"
 
 CAPABILITIES = {
+    "group_volume_commands": True,
+    "saved_speaker_volumes": True,
+    "playback_batch": True,
     "ma_capability_discovery": True,
     "native_sleep_timers": True,
     "playlist_context_playback": True,

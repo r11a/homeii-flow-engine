@@ -15,6 +15,7 @@ from homeassistant.helpers.entity_registry import async_get as async_get_entity_
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import async_get_runtime
+from .instance_registry import check_entity_session
 from .const import CONF_INSTANCE_ID, CONF_PROFILE_ID, DEFAULT_INSTANCE_ID, DEFAULT_PROFILE_ID, DOMAIN, NAME, SIGNAL_ENGINE_UPDATED, VERSION
 from .runtime import HomeiiFlowRuntime, _utc_iso
 
@@ -192,6 +193,7 @@ class HomeiiFlowButton(ButtonEntity):
 
     async def async_press(self) -> None:
         """Run the selected Engine action."""
+        await check_entity_session(self)
         action = self.entity_description.action
         result: dict[str, Any]
         if action == "refresh_state":
@@ -329,6 +331,7 @@ class HomeiiFlowScheduleRunButton(ButtonEntity):
 
     async def async_press(self) -> None:
         """Run this schedule immediately."""
+        await check_entity_session(self)
         schedule = self._schedule()
         if schedule is None:
             self.remove_from_registry()

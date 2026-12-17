@@ -16,6 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_point_in_time
 
 from . import async_get_runtime
+from .instance_registry import check_entity_session
 from .const import CONF_INSTANCE_ID, CONF_PROFILE_ID, DEFAULT_PROFILE_ID, DOMAIN, NAME, SIGNAL_ENGINE_UPDATED, VERSION
 from .runtime import (
     HomeiiFlowRuntime,
@@ -204,10 +205,12 @@ class HomeiiFlowSystemScreensaverSwitch(SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable the system screensaver."""
+        await check_entity_session(self)
         await self._runtime.async_set_screensaver_config({"profile_id": self._profile_id, "enabled": True})
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable the system screensaver."""
+        await check_entity_session(self)
         await self._runtime.async_set_screensaver_config({"profile_id": self._profile_id, "enabled": False})
 
 
@@ -312,6 +315,7 @@ class HomeiiFlowScheduleSwitch(SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable the schedule."""
+        await check_entity_session(self)
         schedule = self._schedule()
         if schedule is None:
             return
@@ -321,6 +325,7 @@ class HomeiiFlowScheduleSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable the schedule."""
+        await check_entity_session(self)
         schedule = self._schedule()
         if schedule is None:
             return
@@ -543,6 +548,7 @@ class HomeiiFlowTimerSwitch(SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable the timer."""
+        await check_entity_session(self)
         timer = self._timer()
         if timer is None:
             return
@@ -552,6 +558,7 @@ class HomeiiFlowTimerSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable the timer without deleting it."""
+        await check_entity_session(self)
         timer = self._timer()
         if timer is None:
             return
@@ -728,6 +735,7 @@ class HomeiiFlowVolumeRuleSwitch(SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable this volume rule."""
+        await check_entity_session(self)
         rule = self._rule()
         if rule is None:
             return
@@ -737,6 +745,7 @@ class HomeiiFlowVolumeRuleSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable this volume rule."""
+        await check_entity_session(self)
         rule = self._rule()
         if rule is None:
             return

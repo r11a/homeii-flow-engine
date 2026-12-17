@@ -7,10 +7,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 from aiohttp import WSMsgType, web
 from homeassistant.components.http import HomeAssistantView
+from homeassistant.components.http.const import KEY_HASS_USER
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import DOMAIN
-from .instance_registry import resolve_runtime
+from .instance_registry import FamilyAccessDenied, resolve_session
 
 
 async def relay_frames(source, destination) -> None:
@@ -37,7 +37,10 @@ class HomeiiFlowSendspinView(HomeAssistantView):
     async def get(self, request: web.Request, client_id: str):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", client_id):
             raise web.HTTPBadRequest(text="Invalid player id")
-        runtime = resolve_runtime(self.hass.data[DOMAIN], request.query.get("instance_id"))
+        try:
+            runtime = resolve_session(self.hass, request.get(KEY_HASS_USER), dict(request.query))
+        except FamilyAccessDenied as error:
+            raise web.HTTPForbidden(text=str(error)) from error
         urls = runtime.music_assistant_base_urls()
         tokens = runtime.music_assistant_tokens()
         if not urls or not tokens:

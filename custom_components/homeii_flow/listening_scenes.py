@@ -55,7 +55,22 @@ async def _run_speaker_group(runtime, item, *, can_remove_speakers):
         if removed:
             command["remove_members"] = removed
         await runtime.async_apply_group(command)
-    return {"ok": True, "owner": owner, "members": members, "missing": missing, "incompatible": incompatible}
+    result = {"ok": True, "owner": owner, "members": members, "missing": missing, "incompatible": incompatible}
+    # Never adjust an unrelated player if a saved group could not be formed.
+    if members and item.get("levels"):
+        failed = []
+        for entity in [owner, *members]:
+            level = item["levels"].get(entity)
+            if isinstance(level, bool) or not isinstance(level, (int, float)) or not 0 <= level <= 1:
+                failed.append(entity)
+                continue
+            try:
+                # Use the normal route, including active per-player limits.
+                await runtime.async_player_command({"player": entity, "command": "volume", "volume_level": level})
+            except Exception:
+                failed.append(entity)
+        result["volume_failed"] = failed
+    return result
 
 
 async def save_scene(runtime, payload):
@@ -96,6 +111,15 @@ async def save_scene(runtime, payload):
     item = {"id": key, "name": name, "player": player, "members": unique_members, "lights": []}
     if not is_group:
         item.update(media_id=media, lights=list(dict.fromkeys(lights)), volume=volume, profile_id=profile)
+    if is_group and payload.get("save_levels") is True:
+        levels = {}
+        for entity in [player, *unique_members]:
+            attrs = (runtime._player_snapshot_for_entity(entity) or {}).get("attributes") or {}
+            level = attrs.get("volume_level")
+            if isinstance(level, bool) or not isinstance(level, (int, float)) or not 0 <= level <= 1:
+                raise ValueError("Every speaker must report a current volume to save levels")
+            levels[entity] = level
+        item["levels"] = levels
     previous = store.get(key)
     store[key] = item
     try: await runtime.async_save()

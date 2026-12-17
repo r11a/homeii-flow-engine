@@ -36,6 +36,18 @@ class OnboardingTests(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,'automatic_login_failed'):
             await ns['create_onboarding_token'](session,'http://ma:8095','user','bad')
         self.assertEqual(len(session.ws.sent),1)
+    async def test_guest_token_denial_is_actionable(self):
+        session=Session()
+        original=session.ws.receive_json
+        async def reply():
+            if session.ws.sent and session.ws.sent[-1]['command']=='auth/token/create':
+                return {'message_id':session.ws.sent[-1]['message_id'], 'error_code':22,
+                        'details':'Long-lived tokens cannot be created for guest accounts'}
+            return await original()
+        session.ws.receive_json=reply
+        with self.assertRaisesRegex(ValueError,'family_guest'):
+            await ns['create_onboarding_token'](session,'http://ma:8095','guest','secret')
+
     async def test_rejects_credentials_and_fragments_in_url(self):
         for url in ['http://user:pass@ma:8095','http://ma:8095/#/home','file:///tmp']:
             with self.assertRaisesRegex(ValueError,'invalid_url'):
