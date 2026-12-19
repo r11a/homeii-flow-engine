@@ -1860,6 +1860,7 @@ class HomeiiFlowRuntime:
                     "volume_rules": _safe_list(stored.get("volume_rules")),
                     "announcements": _safe_list(stored.get("announcements")),
                     "activity": _safe_list(stored.get("activity")),
+                    "my_flow_rooms": stored.get("my_flow_rooms") if isinstance(stored.get("my_flow_rooms"), dict) else {},
                     "playback_stats": stored.get("playback_stats") if isinstance(stored.get("playback_stats"), dict) else {},
                     "interface_preferences": stored.get("interface_preferences") if isinstance(stored.get("interface_preferences"), dict) else {},
                     "media_shortcuts": stored.get("media_shortcuts") if isinstance(stored.get("media_shortcuts"), dict) else {},
@@ -2920,6 +2921,10 @@ class HomeiiFlowRuntime:
             raise HomeiiFlowServiceUnavailable("Music Assistant returned an invalid queue catalog.")
         queues_by_id = {_clean_string(item.get("queue_id")): item for item in queues if isinstance(item, dict)}
         queue_ids = set(queues_by_id)
+        # A player's own queue may have an independent ID. An explicit active
+        # queue or a group leader still takes precedence over that mapping.
+        by_player = {_clean_string(q["player_id"]): key for key, q in queues_by_id.items()
+                     if q.get("player_id") and key}
         resolved_players = []
         for raw in raw_players:
             if not isinstance(raw, dict):
@@ -2928,7 +2933,12 @@ class HomeiiFlowRuntime:
             candidates = [raw.get("active_queue"), source, raw.get("synced_to"), raw.get("active_group")]
             if not source:
                 candidates.append(raw.get("player_id"))
-            queue_id = next((_clean_string(value) for value in candidates if value and _clean_string(value) in queue_ids), "")
+            queue_id = ""
+            for value in candidates:
+                candidate = _clean_string(value)
+                if candidate and (candidate in queue_ids or candidate in by_player):
+                    queue_id = candidate if candidate in queue_ids else by_player[candidate]
+                    break
             resolved_players.append({**raw, "active_queue": queue_id})
         players = [
             player
@@ -3175,6 +3185,9 @@ class HomeiiFlowRuntime:
         if ended_entities:
             self._playback_stats_dirty = True
 
+        if self._storage.get("my_flow_rooms"):
+            from .my_flow import observe
+            observe(self, playing, local_now)
         self._playback_stats_active_entities = active_entities
         stats = self._playback_stats_storage()
         stats["last_updated_at"] = _utc_iso()
@@ -5098,6 +5111,10 @@ class HomeiiFlowRuntime:
             elif command == "player_queues/transfer":
                 self._playback_requests.cancel_queue(args.get("source_queue_id"))
                 self._playback_requests.cancel_queue(args.get("target_queue_id"))
+        if command in {"music/artists/artist_albums", "music/artists/artist_tracks"}:
+            params = (getattr(self, "_ma_capabilities", None) or {}).get("commands", {}).get(command, {}).get("parameters", [])
+            if "provider_filter" in params and "in_library_only" not in params and args.get("in_library_only") is False:
+                args = {key: value for key, value in args.items() if key != "in_library_only"}
         cacheable = self._music_assistant_command_cacheable(command)
         cache_key = self._music_assistant_command_cache_key(command, args) if cacheable else ""
         cache_worker = bool(payload.get("_homeii_cache_worker"))
@@ -5202,7 +5219,8 @@ class HomeiiFlowRuntime:
         )
         # Some providers return an empty first page after exhausting their
         # retry budget. Do not pin that transient failure for the cache TTL.
-        if cacheable and command == "music/playlists/playlist_tracks" and not result:
+        if cacheable and command in {"music/playlists/playlist_tracks", "music/albums/album_tracks",
+                                      "music/artists/artist_albums", "music/artists/discography"} and not result:
             self._media_command_cache.pop(cache_key, None)
             cacheable = False
         if cacheable and mutation_revision == getattr(self, "_media_mutation_revision", 0):

@@ -86,6 +86,24 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await runtime.async_music_assistant_command({"command": "music/playlists/move_playlist_track", "args": {"db_playlist_id": "1", "from_position": 1, "to_position": 3, "uri": "library://track/8"}})
         self.assertFalse(runtime._media_command_cache, "Pre-edit detail pages must not be persisted for reuse after restart")
 
+    async def test_endless_mix_starts_on_active_group_queue_and_requires_playback_change(self):
+        runtime = Runtime()
+        runtime._player_readiness = lambda _: {"ready": True}
+        runtime._resolve_ma_player_id = lambda _: "child"
+        runtime._bump_snapshot_revision = Mock()
+        for kind in ("artist", "album", "track", "playlist", "genre"):
+            uri = f"radio_playlist://playlist/library://{kind}/42"
+            before = {"queue_id":"independent", "state":"playing", "current_item":{"queue_item_id":"old"}}
+            after = {**before, "current_item":{"queue_item_id":"new"}}
+            call = runtime.async_music_assistant_command = AsyncMock(side_effect=[
+                {"data":before}, {}, {"data":before}, {"data":after}])
+            result = await runtime._async_execute_play_media({
+                "player":"room", "media_id":uri, "media_type":"playlist", "enqueue":"play", "verify_playback":True})
+            self.assertTrue(result["verified"])
+            self.assertEqual(call.await_count, 4)
+            self.assertEqual(call.await_args_list[1].args[0], {"command":"player_queues/play_media",
+                "args":{"queue_id":"independent", "media":[uri], "option":"replace", "radio_mode":False}})
+
     async def test_play_from_here_keeps_parent_sort_duplicate_position_and_fraction(self):
         runtime = Runtime()
         runtime._ma_capabilities = namespace["build_capabilities"]({}, [{"command": "player_queues/play_media", "parameters": [{"name": key} for key in ("start_item", "sort_field", "sort_direction", "start_position")]}], None, None, [], [])

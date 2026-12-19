@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import voluptuous as vol
@@ -62,12 +63,16 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_radio_search)
     websocket_api.async_register_command(hass, websocket_get_context)
     websocket_api.async_register_command(hass, websocket_get_capabilities)
+    websocket_api.async_register_command(hass, websocket_displays)
+    websocket_api.async_register_command(hass, websocket_visuals)
     websocket_api.async_register_command(hass, websocket_mcp_status)
     websocket_api.async_register_command(hass, websocket_subscribe_music_assistant_events)
     websocket_api.async_register_command(hass, websocket_get_bootstrap)
     websocket_api.async_register_command(hass, websocket_get_required_connections)
     websocket_api.async_register_command(hass, websocket_run_diagnostics)
     websocket_api.async_register_command(hass, websocket_get_stats)
+    websocket_api.async_register_command(hass, websocket_my_flow)
+    websocket_api.async_register_command(hass, websocket_my_flow_room)
     websocket_api.async_register_command(hass, websocket_get_playback_stats)
     websocket_api.async_register_command(hass, websocket_get_players)
     websocket_api.async_register_command(hass, websocket_get_orchestration_status)
@@ -190,6 +195,48 @@ def websocket_get_required_connections(hass: HomeAssistant, connection: ActiveCo
 def websocket_get_stats(hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]) -> None:
     """Return Engine stats."""
     connection.send_result(msg["id"], _runtime(hass, msg).stats())
+
+
+@websocket_api.websocket_command({vol.Required("type"): "homeii_flow/my_flow/get", **BASE_SCHEMA})
+@websocket_api.async_response
+async def websocket_my_flow(hass, connection, msg):
+    from .my_flow import dashboard
+    from .runtime import _local_datetime
+    runtime = _runtime(hass, msg)
+    user = connection.user
+    def allowed(entity):
+        return user.is_admin or user.permissions.check_entity(entity, "read")
+    entity = msg.get("selected_player", "")
+    if not entity.startswith("media_player.") or not allowed(entity):
+        entity = ""
+    data = await dashboard(runtime, _local_datetime(), msg.get("profile_id", ""), entity,
+                           allowed, hass.config.time_zone or "UTC", user.is_admin)
+    connection.send_result(msg["id"], data)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "homeii_flow/my_flow/room",
+                                  **BASE_SCHEMA, vol.Required("enabled"): bool})
+@websocket_api.async_response
+async def websocket_my_flow_room(hass, connection, msg):
+    if not connection.user.is_admin:
+        connection.send_error(msg["id"], "unauthorized", "Administrator required")
+        return
+    runtime = _runtime(hass, msg)
+    entity = msg.get("selected_player", "")
+    rooms = runtime._storage.setdefault("my_flow_rooms", {})
+    if msg["enabled"]:
+        if not entity.startswith("media_player.") or entity not in {
+            p.get("entity_id") for p in runtime.music_assistant_players_snapshot()
+        }:
+            connection.send_error(msg["id"], "invalid_player", "Select a Music Assistant player")
+            return
+        rooms.setdefault(entity, [])
+    else:
+        rooms.pop(entity, None)
+        runtime._my_flow_observed = {k:v for k,v in getattr(runtime, "_my_flow_observed", {}).items()
+                                     if k[0] != entity}
+    await runtime.async_save()
+    connection.send_result(msg["id"], {"enabled": entity in rooms})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/playback_stats/get", **BASE_SCHEMA})
@@ -1000,6 +1047,77 @@ async def websocket_get_capabilities(hass, connection, msg):
         connection.send_result(msg["id"], await _runtime(hass, msg).async_ma_capabilities(msg.get("refresh", False)))
     except Exception as err:
         connection.send_error(msg["id"], getattr(err, "code", "capabilities_failed"), str(err))
+
+
+def _visual_player(runtime, connection, msg):
+    entity = msg.get("selected_player", "")
+    if not entity:
+        return ""
+    if not connection.user.is_admin:
+        if not entity.startswith("media_player.") or not connection.user.permissions.check_entity(entity, "read"):
+            return ""
+        if entity not in runtime._ma_players_by_entity:
+            return ""
+    return runtime._resolve_ma_player_id(entity)
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "homeii_flow/displays", **BASE_SCHEMA,
+    vol.Required("action"): vol.In(["list", "show", "hide"]),
+    vol.Optional("target"): str,
+    vol.Optional("mode"): vol.In(["now_playing", "party"]),
+})
+@websocket_api.async_response
+async def websocket_displays(hass, connection, msg):
+    from .visuals import display_command
+    if not connection.user.is_admin:
+        connection.send_error(msg["id"], "unauthorized", "Administrator required")
+        return
+    try:
+        runtime = _runtime(hass, msg)
+        result = await display_command(runtime, msg["action"], msg.get("target",""),
+                                       msg.get("mode",""), _visual_player(runtime,connection,msg))
+        connection.send_result(msg["id"], result)
+    except Exception:
+        connection.send_error(msg["id"], "display_unavailable", "Display command unavailable")
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "homeii_flow/visuals", **BASE_SCHEMA,
+    vol.Optional("full", default=False): bool,
+})
+@websocket_api.async_response
+async def websocket_visuals(hass, connection, msg):
+    from .visuals import stream_frames
+    runtime = _runtime(hass, msg)
+    player = _visual_player(runtime, connection, msg)
+    client = runtime._music_assistant_client
+    if not player or not client.snapshot().get("authenticated"):
+        connection.send_error(msg["id"], "unavailable", "No authorized player")
+        return
+    def valid():
+        try:
+            return (msg["id"] in connection.subscriptions and connection.user.is_active
+                    and resolve_session(hass, connection.user, dict(msg)) is runtime
+                    and _visual_player(runtime, connection, msg) == player)
+        except (FamilyAccessDenied, ValueError):
+            return False
+
+    def send(data):
+        connection.send_message(websocket_api.event_message(msg["id"], data))
+
+    async def follow():
+        await asyncio.sleep(0)  # Let HA register the subscription before eager tasks run.
+        try:
+            await stream_frames(client, player, send, valid, msg.get("full", False))
+        except Exception:
+            pass  # Never send transport errors with server details to the browser.
+        if msg["id"] in connection.subscriptions:
+            send({"ended":True})
+
+    task = hass.async_create_background_task(follow(), "homeii_flow.visuals")
+    connection.subscriptions[msg["id"]] = task.cancel
+    connection.send_result(msg["id"])
 
 
 @websocket_api.websocket_command({vol.Required("type"): "homeii_flow/mcp/status", **BASE_SCHEMA})
