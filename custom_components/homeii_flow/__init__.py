@@ -24,7 +24,8 @@ from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.service import async_register_admin_service
 
 from .artwork_security import (
-    ARTWORK_SECURITY_HEADERS, artwork_content_type, public_session, public_url, raster_type, same_origin,
+    ARTWORK_SECURITY_HEADERS, artwork_content_type, artwork_response, public_session, public_url,
+    raster_type, same_origin,
 )
 from .sendspin_bridge import HomeiiFlowSendspinView
 
@@ -430,8 +431,8 @@ class HomeiiFlowArtworkProxyView(HomeAssistantView):
 
         Only image responses are accepted, so nothing else is ever served from the
         Home Assistant origin. ``external`` sources are third-party URLs: they are
-        fetched only from public addresses, without the MA token and without
-        following redirects.
+        fetched only from public addresses without the MA token. Only validated
+        Cover Art Archive mirror redirects may be followed.
         """
         headers = {"Accept": "image/*,*/*;q=0.8"}
         if external:
@@ -443,9 +444,7 @@ class HomeiiFlowArtworkProxyView(HomeAssistantView):
         elif ma_tokens and same_origin(url, ma_base_urls) and any(url.startswith(f"{base.rstrip('/')}/") for base in ma_base_urls):
             headers["Authorization"] = f"Bearer {ma_tokens[0]}"
         try:
-            async with session.get(
-                url, timeout=timeout, headers=headers, allow_redirects=False
-            ) as response:
+            async with artwork_response(session, url, timeout, headers, external=external) as response:
                 if response.status != 200:
                     return None
                 content_type = artwork_content_type(response.headers.get("Content-Type"))

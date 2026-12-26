@@ -249,6 +249,56 @@ class ProxyContract(IsolatedAsyncioTestCase):
         self.assertIn("sandbox", second.headers["Content-Security-Policy"])
         self.session.get.assert_called_once()
 
+    async def test_archive_cover_redirect_uses_public_client_and_caches_original(self):
+        name = "mbid-release-1_thumb1200.jpg"
+        src = f"https://archive.org/download/mbid-release/{name}"
+        token = self.runtime.register_artwork_source(src).split("/")[-1]
+        self.response(b"", 302)
+        redirect = self.session.get.return_value
+        dest = f"https://ia800.us.archive.org/12/items/mbid-release/{name}"
+        redirect.headers["Location"] = dest
+        self.response(self.png)
+        self.session.get.side_effect = [redirect, self.session.get.return_value]
+        for _ in range(2):
+            response = await self.view.get(SimpleNamespace(headers={}), token)
+            self.assertEqual(response.body, self.png)
+        self.assertEqual([str(c.args[0]) for c in self.session.get.call_args_list], [src, dest])
+        for call in self.session.get.call_args_list:
+            self.assertFalse(call.kwargs["allow_redirects"])
+            self.assertNotIn("Authorization", call.kwargs["headers"])
+
+    async def test_archive_redirect_cannot_change_trust_or_file(self):
+        src = "https://archive.org/download/mbid-release/mbid-release-1.jpg"
+        token = self.runtime.register_artwork_source(src).split("/")[-1]
+        for destination in (
+            "http://ia.archive.org/mbid-release-1.jpg",
+            "https://ia.archive.org.example/mbid-release-1.jpg",
+            "https://user@ia.archive.org/mbid-release-1.jpg",
+            "https://ia.archive.org:1234/mbid-release-1.jpg",
+            "https://ia.archive.org/other.jpg", "http://ma.test/cover", "/private",
+        ):
+            self.session.get.reset_mock()
+            self.response(b"", 302)
+            self.session.get.return_value.headers["Location"] = destination
+            with self.assertRaises(web.HTTPNotFound):
+                await self.view.get(SimpleNamespace(headers={}), token)
+            self.session.get.assert_called_once()
+
+    async def test_archive_mirror_redirects_are_bounded_and_still_require_raster(self):
+        src = "https://archive.org/download/mbid-release/mbid-release-1.jpg"
+        token = self.runtime.register_artwork_source(src).split("/")[-1]
+        self.response(b"", 302)
+        redirect = self.session.get.return_value
+        redirect.headers["Location"] = "https://ia.archive.org/items/mbid-release-1.jpg"
+        with self.assertRaises(web.HTTPNotFound):
+            await self.view.get(SimpleNamespace(headers={}), token)
+        self.assertEqual(self.session.get.call_count, 3)
+        self.response(b"invalid image")
+        self.session.get.side_effect = [redirect, self.session.get.return_value]
+        with self.assertRaises(web.HTTPNotFound):
+            await self.view.get(SimpleNamespace(headers={}), token)
+        self.assertFalse(self.runtime._artwork_content_cache)
+
     async def test_reject_redirects_invalid_bodies_and_oversize(self):
         token = self.runtime.register_artwork_source("https://logo.test/a", external=True).split("/")[-1]
         for args in [(self.png,302), (b"not an image",), (self.png,200,"text/html"),

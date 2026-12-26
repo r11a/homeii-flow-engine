@@ -10,6 +10,7 @@ import asyncio
 import ipaddress
 import socket
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from aiohttp.abc import AbstractResolver
@@ -67,6 +68,33 @@ def public_url(url: str) -> URL | None:
         return target
     except (ValueError, UnicodeError):
         return None
+
+
+@asynccontextmanager
+async def artwork_response(session, url, timeout, headers, *, external):
+    """Allow only bounded Cover Art Archive mirror hops through the public client."""
+    mirror = (
+        external and url.scheme == "https" and url.raw_host == "archive.org"
+        and url.port == 443 and url.path.startswith("/download/mbid-")
+        and url.name.startswith("mbid-")
+    )
+    # Release each response before opening the next, with one total time budget.
+    async with asyncio.timeout(timeout.total):
+        for hop in range(3):
+            async with session.get(
+                url, timeout=timeout, headers=headers, allow_redirects=False
+            ) as response:
+                if (not mirror or hop == 2
+                        or response.status not in (301, 302, 303, 307, 308)):
+                    yield response
+                    return
+                next_url = public_url(response.headers.get("Location", ""))
+                if (next_url is None or next_url.scheme != "https" or next_url.port != 443
+                        or not next_url.raw_host.endswith(".archive.org")
+                        or next_url.name != url.name):
+                    yield response
+                    return
+                url = next_url
 
 
 async def _default_resolver(host: str, port: int) -> list[Any]:

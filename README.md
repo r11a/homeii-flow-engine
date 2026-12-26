@@ -1,16 +1,20 @@
 <p align="center"><img src="logo.png" alt="HOMEii Flow" width="360"></p>
 <h1 align="center">HOMEii Flow Engine</h1>
 <p align="center"><strong>The connection between your music dashboard and your smart home.</strong><br>Music Assistant state, playback and home automation — through Home Assistant.</p>
-<p align="center"><img alt="Engine 1.5.0" src="https://img.shields.io/badge/Engine-1.5.0-c89b56"><img alt="Home Assistant integration" src="https://img.shields.io/badge/Home_Assistant-custom_integration-41BDF5"><img alt="Stable" src="https://img.shields.io/badge/Status-STABLE-2ea44f"></p>
+<p align="center"><img alt="Engine 1.5.1" src="https://img.shields.io/badge/Engine-1.5.1-c89b56"><img alt="Home Assistant integration" src="https://img.shields.io/badge/Home_Assistant-custom_integration-41BDF5"><img alt="Stable" src="https://img.shields.io/badge/Status-STABLE-2ea44f"></p>
 <p align="center"><a href="https://github.com/r11a/homeii-music-flow">Music Flow card</a> · <a href="#installation">Installation</a> · <a href="#configuration-fields">Configuration</a> · <a href="#automations-you-can-build">Automations</a> · <a href="#troubleshooting">Troubleshooting</a> · <a href="docs/BETA_UPGRADE_HE.md">עברית</a></p>
 
 
 > [!IMPORTANT]
-> **Current pair: Engine `1.5.0` + card `6.5.0`. Install the Engine first.** Updating the card from 5.9.3 before the Engine is a breaking, unsupported order.
+> **Current pair: Engine `1.5.1` + card `6.5.2`. Install the Engine first.** Updating the card from 5.9.3 before the Engine is a breaking, unsupported order.
 
 > [!WARNING]
 > **Upgrading the card from 5.9.3 requires installing this Engine first.** The 6.0 card is not a standalone replacement JavaScript file. Keep 5.9.3 active until the Engine is installed, configured and loading successfully. Back up HA, the dashboard, resource URL and previous files before testing. The Engine can execute schedules, timers and volume rules even when the dashboard is closed.
 
+
+## New in 1.5.1
+
+Engine 1.5.1 [restores covers served by Internet Archive mirrors](RELEASE_NOTES_1.5.1.md). You can also [set up HACS update notifications](#optional-release-notifications) for both repositories.
 
 ## New in 1.5.0
 
@@ -32,7 +36,7 @@ Independent Engine instances, native playlist playback, non-admin event subscrip
 
 [![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=r11a&repository=homeii-flow-engine&category=integration)
 
-HACS must already be installed. This is a **custom repository**, not an official HACS default listing. If the button cannot find it, open **HACS → ⋮ → Custom repositories**, add `https://github.com/r11a/homeii-flow-engine`, choose **Integration**, and add it. Open HOMEii Flow Engine, install **1.5.0** for card **6.5.0**, then **restart Home Assistant**. The button opens HACS; it does not silently install anything.
+HACS must already be installed. This is a **custom repository**, not an official HACS default listing. If the button cannot find it, open **HACS → ⋮ → Custom repositories**, add `https://github.com/r11a/homeii-flow-engine`, choose **Integration**, and add it. Open HOMEii Flow Engine, install **1.5.1** for card **6.5.2**, then **restart Home Assistant**. The button opens HACS; it does not silently install anything.
 
 ### 2. Add and configure the integration after restarting
 
@@ -50,7 +54,7 @@ If My Home Assistant opens the wrong server, change its instance URL to your own
 
 ### Manual installation without HACS
 
-Download [homeii-flow-engine-1.5.0.zip](https://github.com/r11a/homeii-flow-engine/releases/download/v1.5.0/homeii-flow-engine-1.5.0.zip), extract it, and copy the complete `custom_components/homeii_flow` folder into `/config/custom_components/`. The resulting file must be `/config/custom_components/homeii_flow/manifest.json`. Restart HA, then use **Add integration** above. Do not create an extra nested `custom_components` directory.
+Download [homeii-flow-engine-1.5.1.zip](https://github.com/r11a/homeii-flow-engine/releases/download/v1.5.1/homeii-flow-engine-1.5.1.zip), extract it, and copy the complete `custom_components/homeii_flow` folder into `/config/custom_components/`. The resulting file must be `/config/custom_components/homeii_flow/manifest.json`. Restart HA, then use **Add integration** above. Do not create an extra nested `custom_components` directory.
 
 ## Artwork lighting and listening insights
 
@@ -72,8 +76,8 @@ Radio Browser station queries can also run through the Engine (`radio/search`). 
 
 | Component | What it does | Repository |
 |---|---|---|
-| Music Flow `6.1.0` | Artwork-driven player, contextual wheels, library, queue, lyrics and touch interface | [HOMEii Music Flow](https://github.com/r11a/homeii-music-flow) |
-| Flow Engine `1.5.0` | Required HA integration that connects the card and automations to MA | [HOMEii Flow Engine](https://github.com/r11a/homeii-flow-engine) |
+| Music Flow `6.5.2` | Artwork-driven player, contextual wheels, library, queue, lyrics and touch interface | [HOMEii Music Flow](https://github.com/r11a/homeii-music-flow) |
+| Flow Engine `1.5.1` | Required HA integration that connects the card and automations to MA | [HOMEii Flow Engine](https://github.com/r11a/homeii-flow-engine) |
 
 The Engine is **not an add-on or a Music Assistant server**. It does not replace MA or HA's official Music Assistant integration. The browser connects to HA; the Engine maintains authenticated MA access and shares useful state with the card. MA remains authoritative for players, media and queues.
 
@@ -192,6 +196,29 @@ The integration declares sensor, binary sensor, switch, button, number and calen
 | Calendar | Upcoming stored HOMEii schedules |
 
 Actual entity IDs are generated by HA and may have suffixes. Select them in the UI; do not assume an example entity ID exists in your installation.
+
+### Optional release notifications
+
+For installations managed by HACS, check the [update entities](https://www.hacs.xyz/docs/use/entities/update/) for both repositories. If one is missing, open that repository in HACS, select **Update information** and check again.
+
+To receive a [Home Assistant notification](https://www.home-assistant.io/integrations/persistent_notification/) when an [update becomes available](https://www.home-assistant.io/integrations/update/), paste this into a new automation's YAML editor. Replace both example IDs with the ones in your installation. The automation only displays a message. You choose when to install each release.
+
+```yaml
+alias: HOMEii release notifications
+mode: queued
+triggers:
+  - trigger: state
+    entity_id:
+      - update.homeii_flow_engine
+      - update.homeii_music_flow
+    to: "on"
+actions:
+  - action: persistent_notification.create
+    data:
+      notification_id: "{{ trigger.to_state.object_id }}_release"
+      title: "{{ trigger.to_state.name }}"
+      message: "Version {{ trigger.to_state.attributes.latest_version }} is available in HACS."
+```
 
 ## Automations you can build
 
